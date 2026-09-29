@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -435,6 +436,19 @@ func socks5ProxyFromEnv() (string, error) {
 	}
 	if err := mcpgrafana.ValidateSOCKS5ProxyURL(raw); err != nil {
 		return "", fmt.Errorf("invalid GRAFANA_SOCKS5_PROXY: %w", err)
+	}
+	return raw, nil
+}
+
+// hostHeaderFromEnv reads and validates GRAFANA_HOST_HEADER, failing fast
+// rather than silently breaking every Grafana request later.
+func hostHeaderFromEnv() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("GRAFANA_HOST_HEADER"))
+	if raw == "" {
+		return "", nil
+	}
+	if err := mcpgrafana.ValidateHostHeader(raw); err != nil {
+		return "", fmt.Errorf("invalid GRAFANA_HOST_HEADER: %w", err)
 	}
 	return raw, nil
 }
@@ -892,6 +906,73 @@ func validateCallerAuthHeader(cred callerCredential) error {
 		return fmt.Errorf("refusing to start: caller authentication is enabled (--server-auth-token / %s) while GRAFANA_FORWARD_HEADERS forwards the %s header. %s is reserved for MCP caller authentication and would leak to Grafana. Remove %s from GRAFANA_FORWARD_HEADERS, or unset the caller token to run in proxy-forwarding mode", serverAuthTokenEnvVar, cred.header, cred.header, cred.header)
 	}
 	return nil
+}
+
+const oauthAuthorizationServerEnvVar = "MCP_GRAFANA_OAUTH_AUTHORIZATION_SERVER"
+
+const oauthResourceEnvVar = "MCP_GRAFANA_OAUTH_RESOURCE"
+
+// oauthProtectedResourcePath is the RFC 9728 well-known discovery path.
+const oauthProtectedResourcePath = "/.well-known/oauth-protected-resource"
+
+// oauthResourceConfig configures RFC 9728 discovery of an external OAuth
+// broker (e.g. behind GCP IAP). Unrelated to callerAuthConfig's static secret.
+type oauthResourceConfig struct {
+	// authorizationServer is the broker's base URL. Empty disables the endpoint.
+	authorizationServer string
+
+	// resource overrides the advertised "resource" identifier. Empty derives
+	// it per-request from the request's scheme, Host header, and endpoint path.
+	resource string
+}
+
+func (oc *oauthResourceConfig) addFlags() {
+	flag.StringVar(&oc.authorizationServer, "oauth-authorization-server", "", "Base URL of an external OAuth 2.1 authorization server/broker that MCP clients should use to obtain a token for this server. When set, the server exposes GET "+oauthProtectedResourcePath+" (RFC 9728) advertising it, so OAuth-capable MCP clients can discover it automatically. Falls back to the "+oauthAuthorizationServerEnvVar+" environment variable. Has no effect on the stdio transport.")
+	flag.StringVar(&oc.resource, "oauth-resource", "", "Canonical resource identifier advertised in the protected-resource metadata document. Defaults to the request's scheme and Host plus --endpoint-path (streamable-http) or --base-path (sse); set explicitly only if this server is reachable through more than one hostname. Falls back to the "+oauthResourceEnvVar+" environment variable.")
+}
+
+// resolveAuthorizationServer returns the flag value, falling back to the env var.
+func (oc oauthResourceConfig) resolveAuthorizationServer() string {
+	if v := strings.TrimSpace(oc.authorizationServer); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv(oauthAuthorizationServerEnvVar))
+}
+
+// resolveResource returns the flag or env var value; empty means derive it per-request.
+func (oc oauthResourceConfig) resolveResource() string {
+	if v := strings.TrimSpace(oc.resource); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv(oauthResourceEnvVar))
+}
+
+// requestBaseURL reconstructs scheme://host from a request, honoring
+// X-Forwarded-Proto (set by TLS-terminating proxies like IAP/GCLB).
+func requestBaseURL(r *http.Request) string {
+	scheme := "https"
+	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
+		scheme = proto
+	} else if r.TLS == nil {
+		scheme = "http"
+	}
+	return scheme + "://" + r.Host
+}
+
+// oauthProtectedResourceHandler serves RFC 9728 protected-resource metadata.
+// Always unauthenticated: a client has no token before fetching this.
+func oauthProtectedResourceHandler(authorizationServer, resourceOverride, mountPath string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		resource := resourceOverride
+		if resource == "" {
+			resource = requestBaseURL(r) + mountPath
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"resource":              resource,
+			"authorization_servers": []string{authorizationServer},
+		})
+	}
 }
 
 func checkCallerAuthPolicy(transport, address string, tokens []string, logger *slog.Logger) {
@@ -1415,7 +1496,7 @@ func validateMountFlags(transport, basePath, endpointPath, healthzAddress string
 	return nil
 }
 
-func run(transport, addr, basePath, endpointPath string, logLevel slog.Level, dt disabledTools, gc mcpgrafana.GrafanaConfig, tls tlsConfig, hsc httpSecurityConfig, ca callerAuthConfig, obs observability.Config, us usagestats.Config, healthzAddress, instructionsAppend string, sseKeepAlive time.Duration) error {
+func run(transport, addr, basePath, endpointPath string, logLevel slog.Level, dt disabledTools, gc mcpgrafana.GrafanaConfig, tls tlsConfig, hsc httpSecurityConfig, ca callerAuthConfig, oc oauthResourceConfig, obs observability.Config, us usagestats.Config, healthzAddress, instructionsAppend string, sseKeepAlive time.Duration) error {
 	// --base-path feeds every mux pattern, so normalize it once here and let
 	// every mux mount read the same value. main() has already rejected values
 	// these mounts could not serve.
@@ -1603,6 +1684,10 @@ func run(transport, addr, basePath, endpointPath string, logLevel slog.Level, dt
 			caller,
 			hsc.corsOrigins(),
 		)
+		if authServer := oc.resolveAuthorizationServer(); authServer != "" {
+			mux.HandleFunc(oauthProtectedResourcePath, oauthProtectedResourceHandler(authServer, oc.resolveResource(), basePath))
+			slog.Info("OAuth protected-resource metadata enabled", "path", oauthProtectedResourcePath, "authorization_server", authServer)
+		}
 		runOpsServers(registerOps(mux, o, healthzAddress, obs))
 
 		httpSrv := &http.Server{
@@ -1643,6 +1728,10 @@ func run(transport, addr, basePath, endpointPath string, logLevel slog.Level, dt
 			caller,
 			hsc.corsOrigins(),
 		)
+		if authServer := oc.resolveAuthorizationServer(); authServer != "" {
+			mux.HandleFunc(oauthProtectedResourcePath, oauthProtectedResourceHandler(authServer, oc.resolveResource(), mcpEndpoint))
+			slog.Info("OAuth protected-resource metadata enabled", "path", oauthProtectedResourcePath, "authorization_server", authServer)
+		}
 		runOpsServers(registerOps(mux, o, healthzAddress, obs))
 
 		httpSrv := &http.Server{
@@ -1691,6 +1780,8 @@ func main() {
 	hsc.addFlags()
 	var ca callerAuthConfig
 	ca.addFlags()
+	var oc oauthResourceConfig
+	oc.addFlags()
 	var obs observability.Config
 	flag.BoolVar(&obs.MetricsEnabled, "metrics", false, "Enable Prometheus metrics endpoint")
 	flag.StringVar(&obs.MetricsAddress, "metrics-address", "", "Separate address for metrics server (e.g., :9090). If empty, metrics are served on the main server at /metrics")
@@ -1820,6 +1911,12 @@ func main() {
 		os.Exit(2)
 	}
 
+	hostHeader, err := hostHeaderFromEnv()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+
 	mcpgrafana.DynamicMultiOrgEnabled = gc.dynamicMultiOrg
 
 	grafanaConfig := mcpgrafana.GrafanaConfig{
@@ -1842,6 +1939,7 @@ func main() {
 		IncludeArgumentsInSpans:                   gc.includeArgsInSpans,
 		Timeout:                                   gc.timeout,
 		SOCKS5ProxyURL:                            socks5Proxy,
+		HostHeader:                                hostHeader,
 		DashboardSchema:                           gc.dashboardSchema,
 	}
 	grafanaConfig.AllowedGrafanaURLs, err = mcpgrafana.ParseGrafanaURLOverrides(gc.allowedURLs)
@@ -1904,7 +2002,7 @@ func main() {
 		level = slog.LevelDebug
 	}
 
-	if err := run(transport, *addr, *basePath, *endpointPath, level, dt, grafanaConfig, tls, hsc, ca, obs, usageStats, *healthzAddress, *instructionsAppend, *sseKeepAlive); err != nil {
+	if err := run(transport, *addr, *basePath, *endpointPath, level, dt, grafanaConfig, tls, hsc, ca, oc, obs, usageStats, *healthzAddress, *instructionsAppend, *sseKeepAlive); err != nil {
 		slog.Error("Fatal error", "error", err)
 		os.Exit(1)
 	}
