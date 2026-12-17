@@ -7,12 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	mcpgrafana "github.com/grafana/mcp-grafana"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
 )
 
 // Helper function to create string pointers
@@ -217,9 +218,9 @@ func TestGenerateDeeplink(t *testing.T) {
 		params := GenerateDeeplinkParams{
 			ResourceType: "dashboard",
 			DashboardUID: stringPtr("abc123"),
-			QueryParams: map[string]string{
-				"var-datasource": "prometheus",
-				"refresh":        "30s",
+			QueryParams: map[string]StringOrSlice{
+				"var-datasource": {"prometheus"},
+				"refresh":        {"30s"},
 			},
 		}
 
@@ -228,6 +229,31 @@ func TestGenerateDeeplink(t *testing.T) {
 		assert.Contains(t, result, "http://localhost:3000/d/abc123")
 		assert.Contains(t, result, "var-datasource=prometheus")
 		assert.Contains(t, result, "refresh=30s")
+	})
+
+	t.Run("Query params accept a string or an array per key", func(t *testing.T) {
+		var params GenerateDeeplinkParams
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"resourceType": "dashboard",
+			"dashboardUid": "abc123",
+			"queryParams": {"var-instance": ["server1", "server2"], "refresh": "30s", "var-unset": []}
+		}`), &params))
+
+		result, err := generateDeeplink(ctx, params)
+		require.NoError(t, err)
+		assert.Equal(t, "http://localhost:3000/d/abc123?refresh=30s&var-instance=server1&var-instance=server2", result)
+	})
+
+	t.Run("Query params with only empty arrays add nothing", func(t *testing.T) {
+		params := GenerateDeeplinkParams{
+			ResourceType: "dashboard",
+			DashboardUID: stringPtr("abc123"),
+			QueryParams:  map[string]StringOrSlice{"var-unset": {}},
+		}
+
+		result, err := generateDeeplink(ctx, params)
+		require.NoError(t, err)
+		assert.Equal(t, "http://localhost:3000/d/abc123", result)
 	})
 
 	t.Run("Uses public URL from GrafanaClient when available", func(t *testing.T) {
@@ -248,6 +274,36 @@ func TestGenerateDeeplink(t *testing.T) {
 		result, err := generateDeeplink(ctxWithPublicURL, params)
 		require.NoError(t, err)
 		assert.Equal(t, "https://grafana.example.com/d/abc123", result)
+	})
+
+	t.Run("Trailing slash on base URL does not produce double slash", func(t *testing.T) {
+		// Embedders (e.g. the hosted Cloud MCP server) set PublicURL directly
+		// from a stack URL that may end in "/".
+		withPublic := mcpgrafana.WithGrafanaClient(
+			mcpgrafana.WithGrafanaConfig(context.Background(), mcpgrafana.GrafanaConfig{URL: "http://internal:3000"}),
+			&mcpgrafana.GrafanaClient{PublicURL: "https://example.grafana.net/"},
+		)
+		withConfig := mcpgrafana.WithGrafanaConfig(context.Background(), mcpgrafana.GrafanaConfig{URL: "https://example.grafana.net/"})
+
+		for name, ctx := range map[string]context.Context{"public URL": withPublic, "config URL": withConfig} {
+			t.Run(name, func(t *testing.T) {
+				panelID := 1
+				result, err := generateDeeplink(ctx, GenerateDeeplinkParams{
+					ResourceType: "panel",
+					DashboardUID: stringPtr("abc123"),
+					PanelID:      &panelID,
+				})
+				require.NoError(t, err)
+				assert.Equal(t, "https://example.grafana.net/d/abc123?viewPanel=1", result)
+
+				result, err = generateDeeplink(ctx, GenerateDeeplinkParams{
+					ResourceType:  "explore",
+					DatasourceUID: stringPtr("ds1"),
+				})
+				require.NoError(t, err)
+				assert.True(t, strings.HasPrefix(result, "https://example.grafana.net/explore?"), result)
+			})
+		}
 	})
 
 	t.Run("Falls back to config URL when public URL is empty", func(t *testing.T) {
@@ -591,9 +647,28 @@ func TestShortenURL(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "missing url field")
 	})
+
+	t.Run("Strips sub-path prefix so /goto does not double it", func(t *testing.T) {
+		var capturedPath string
+		ts := newShortenTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]string
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			capturedPath = body["path"]
+
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"uid":"sub123","url":"https://grafana.example.com/grafana/goto/sub123"}`))
+		}))
+
+		ctx := newShortenTestContext(ts.URL, "https://grafana.example.com/grafana", "")
+
+		result, err := shortenURL(ctx, "https://grafana.example.com/grafana/d/dash1?from=now-3h&to=now")
+		require.NoError(t, err)
+		assert.Equal(t, "d/dash1?from=now-3h&to=now", capturedPath)
+		assert.Equal(t, "https://grafana.example.com/grafana/goto/sub123", result)
+	})
 }
 
-func TestGenerateDeeplink_ShortenCompatibilityFallback(t *testing.T) {
+func TestGenerateDeeplink_Shorten(t *testing.T) {
 	t.Run("Returns shortened URL when shortening succeeds", func(t *testing.T) {
 		ts := newShortenTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			require.Equal(t, http.MethodPost, r.Method)
@@ -613,7 +688,7 @@ func TestGenerateDeeplink_ShortenCompatibilityFallback(t *testing.T) {
 		assert.Equal(t, "https://grafana.example.com/goto/abc123", result)
 	})
 
-	t.Run("Falls back to long URL when shortening fails", func(t *testing.T) {
+	t.Run("Returns error with long URL when shortening fails", func(t *testing.T) {
 		ts := newShortenTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
@@ -627,8 +702,11 @@ func TestGenerateDeeplink_ShortenCompatibilityFallback(t *testing.T) {
 			DashboardUID: stringPtr("abc123"),
 			Shorten:      true,
 		})
-		require.NoError(t, err)
-		assert.Equal(t, "https://grafana.example.com/d/abc123", result)
+		require.Error(t, err)
+		assert.Empty(t, result)
+		assert.Contains(t, err.Error(), "failed to shorten deeplink")
+		assert.Contains(t, err.Error(), "https://grafana.example.com/d/abc123")
+		assert.Contains(t, err.Error(), "status 403")
 	})
 
 	t.Run("Read-only mode ignores shorten and returns long URL", func(t *testing.T) {
@@ -704,18 +782,23 @@ func TestToGrafanaTimeParam(t *testing.T) {
 		name     string
 		input    string
 		expected string
+		end      bool
 	}{
-		{"relative now-1h", "now-1h", "now-1h"},
-		{"relative now", "now", "now"},
-		{"epoch milliseconds", "1777380300000", "1777380300000"},
-		{"ISO 8601 UTC", "2026-04-28T12:45:00Z", "1777380300000"},
-		{"ISO 8601 with offset", "2026-04-28T13:45:00+01:00", "1777380300000"},
-		{"ISO 8601 with ms", "2026-04-28T12:45:00.000Z", "1777380300000"},
-		{"unrecognized format passthrough", "yesterday", "yesterday"},
+		{"relative now-1h", "now-1h", "now-1h", false},
+		{"relative now", "now", "now", false},
+		{"epoch milliseconds", "1777380300000", "1777380300000", false},
+		{"ISO 8601 UTC", "2026-04-28T12:45:00Z", "1777380300000", false},
+		{"ISO 8601 with offset", "2026-04-28T13:45:00+01:00", "1777380300000", false},
+		{"ISO 8601 with ms", "2026-04-28T12:45:00.000Z", "1777380300000", false},
+		{"date-only start", "2026-04-28", "1777334400000", false},
+		{"date-only end resolves to end of day", "2026-04-28", "1777420799999", true},
+		{"naive datetime as UTC", "2026-04-28T12:45:00", "1777380300000", false},
+		{"naive datetime with fraction as UTC", "2026-04-28T12:45:00.500", "1777380300500", false},
+		{"unrecognized format passthrough", "yesterday", "yesterday", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, toGrafanaTimeParam(tt.input))
+			assert.Equal(t, tt.expected, toGrafanaTimeParam(tt.input, tt.end))
 		})
 	}
 }
@@ -798,10 +881,11 @@ func TestSupportsExplorePanes(t *testing.T) {
 }
 
 // newVersionedGrafanaContext returns a context pointing at a Grafana whose
-// frontend settings report the given version. Each call gets its own server
-// URL, which is also the version cache key, so subtests stay isolated.
+// frontend settings report the given version. The version is cached per URL,
+// and a new server can reuse the port of a closed one, so the cache is reset.
 func newVersionedGrafanaContext(t *testing.T, version string) context.Context {
 	t.Helper()
+	isolateFrontendSettings(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/frontend/settings" {
 			w.WriteHeader(http.StatusNotFound)
@@ -860,4 +944,59 @@ func TestGenerateDeeplink_ExploreFormatByGrafanaVersion(t *testing.T) {
 		// against the top-level datasource.
 		assert.Equal(t, map[string]any{"refId": "A", "expr": "up"}, queries[0])
 	})
+}
+
+func TestGenerateDeeplink_EscapesDashboardUID(t *testing.T) {
+	ctx := mcpgrafana.WithGrafanaConfig(context.Background(), mcpgrafana.GrafanaConfig{URL: "http://localhost:3000"})
+
+	t.Run("dashboard", func(t *testing.T) {
+		got, err := generateDeeplink(ctx, GenerateDeeplinkParams{
+			ResourceType: "dashboard",
+			DashboardUID: stringPtr("a/b?c#d"),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "http://localhost:3000/d/a%2Fb%3Fc%23d", got)
+	})
+
+	t.Run("panel", func(t *testing.T) {
+		panelID := 2
+		got, err := generateDeeplink(ctx, GenerateDeeplinkParams{
+			ResourceType: "panel",
+			DashboardUID: stringPtr("a?b"),
+			PanelID:      &panelID,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "http://localhost:3000/d/a%3Fb?viewPanel=2", got)
+	})
+
+	t.Run("dot segments rejected", func(t *testing.T) {
+		for _, uid := range []string{".", ".."} {
+			_, err := generateDeeplink(ctx, GenerateDeeplinkParams{
+				ResourceType: "dashboard",
+				DashboardUID: stringPtr(uid),
+			})
+			require.Error(t, err, uid)
+			assert.Contains(t, err.Error(), "invalid dashboardUid")
+		}
+	})
+}
+
+func TestGenerateDeeplink_QueryParamsSchemaMatchesPanelImageVariables(t *testing.T) {
+	property := func(tool mcpgrafana.Tool, name string) json.RawMessage {
+		raw, err := json.Marshal(tool.Tool.InputSchema)
+		require.NoError(t, err)
+		var schema struct {
+			Properties map[string]struct {
+				AdditionalProperties json.RawMessage `json:"additionalProperties"`
+			} `json:"properties"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &schema))
+		return schema.Properties[name].AdditionalProperties
+	}
+
+	want := `{"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}`
+	for _, tool := range []mcpgrafana.Tool{GenerateDeeplink, GenerateDeeplinkReadOnly} {
+		assert.JSONEq(t, want, string(property(tool, "queryParams")))
+	}
+	assert.JSONEq(t, want, string(property(GetPanelImage, "variables")))
 }

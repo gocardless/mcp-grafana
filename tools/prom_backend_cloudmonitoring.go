@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/grafana/grafana-openapi-client-go/models"
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
-	mcpgrafana "github.com/grafana/mcp-grafana"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
 	promv1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
 )
@@ -44,7 +45,7 @@ func newCloudMonitoringBackend(ctx context.Context, ds *models.DataSource, proje
 
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   30 * time.Second,
+		Timeout:   cfg.TimeoutOr(mcpgrafana.DefaultGrafanaClientTimeout),
 	}
 
 	return &cloudMonitoringBackend{
@@ -131,16 +132,14 @@ func (b *cloudMonitoringBackend) Query(ctx context.Context, expr string, queryTy
 // The Grafana Cloud Monitoring plugin strips label descriptors from metric
 // descriptors, so we must query actual time series to discover labels.
 func (b *cloudMonitoringBackend) LabelNames(ctx context.Context, matchers []string, start, end time.Time) ([]string, error) {
+	if err := guardUnscopedPrometheusDiscovery(ctx, "Cloud Monitoring label names"); err != nil {
+		return nil, err
+	}
 	project, err := b.project()
 	if err != nil {
 		return nil, err
 	}
-	if start.IsZero() {
-		start = time.Now().Add(-1 * time.Hour)
-	}
-	if end.IsZero() {
-		end = time.Now()
-	}
+	start, end = defaultDiscoveryRange(start, end)
 
 	var filters []interface{}
 	nameFilter := extractNameMatcher(matchers)
@@ -176,6 +175,9 @@ func (b *cloudMonitoringBackend) LabelNames(ctx context.Context, matchers []stri
 // LabelValues returns values for a label. For __name__, it returns metric type names
 // from metric descriptors. For other labels, it uses a TIME_SERIES_LIST HEADERS query.
 func (b *cloudMonitoringBackend) LabelValues(ctx context.Context, labelName string, matchers []string, start, end time.Time) ([]string, error) {
+	if err := guardUnscopedPrometheusDiscovery(ctx, "Cloud Monitoring label values"); err != nil {
+		return nil, err
+	}
 	if labelName == "__name__" {
 		return b.metricNames(ctx, matchers)
 	}
@@ -183,9 +185,33 @@ func (b *cloudMonitoringBackend) LabelValues(ctx context.Context, labelName stri
 	return b.labelValuesViaQuery(ctx, labelName, matchers, start, end)
 }
 
+func (b *cloudMonitoringBackend) MetricNames(ctx context.Context, re *regexp.Regexp, limit int, _, _ time.Time) ([]string, error) {
+	if err := guardUnscopedPrometheusDiscovery(ctx, "Cloud Monitoring metric names"); err != nil {
+		return nil, err
+	}
+	// The Cloud Monitoring plugin doesn't support limits or regex matching, so do all of that in the client.
+	names, err := b.metricNames(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	matches := make([]string, 0, min(limit, len(names)))
+	for _, name := range names {
+		if re == nil || re.MatchString(name) {
+			matches = append(matches, name)
+			if len(matches) == limit {
+				break
+			}
+		}
+	}
+	return matches, nil
+}
+
 // MetricMetadata returns metadata for metrics by fetching metric descriptors.
 func (b *cloudMonitoringBackend) MetricMetadata(ctx context.Context, metric string, limit int) (map[string][]promv1.Metadata, error) {
-	descriptors, err := b.fetchMetricDescriptors(ctx)
+	if err := guardUnscopedPrometheusDiscovery(ctx, "Cloud Monitoring metric metadata"); err != nil {
+		return nil, err
+	}
+	descriptors, err := b.fetchMetricDescriptors(ctx, false)
 	if err != nil {
 		return nil, fmt.Errorf("fetching metric descriptors: %w", err)
 	}
@@ -211,7 +237,7 @@ func (b *cloudMonitoringBackend) MetricMetadata(ctx context.Context, metric stri
 
 // metricNames returns metric type names from metric descriptors.
 func (b *cloudMonitoringBackend) metricNames(ctx context.Context, matchers []string) ([]string, error) {
-	descriptors, err := b.fetchMetricDescriptors(ctx)
+	descriptors, err := b.fetchMetricDescriptors(ctx, true)
 	if err != nil {
 		return nil, fmt.Errorf("fetching metric descriptors: %w", err)
 	}
@@ -234,12 +260,7 @@ func (b *cloudMonitoringBackend) labelValuesViaQuery(ctx context.Context, labelN
 	if err != nil {
 		return nil, err
 	}
-	if start.IsZero() {
-		start = time.Now().Add(-1 * time.Hour)
-	}
-	if end.IsZero() {
-		end = time.Now()
-	}
+	start, end = defaultDiscoveryRange(start, end)
 
 	var filters []interface{}
 	nameFilter := extractNameMatcher(matchers)
@@ -275,7 +296,7 @@ func (b *cloudMonitoringBackend) labelValuesViaQuery(ctx context.Context, labelN
 // fetchMetricDescriptors calls the Cloud Monitoring plugin's /metricDescriptors/ resource endpoint.
 // The Grafana plugin handles GCP API pagination internally and returns all descriptors
 // as a flat JSON array (not the raw GCP API wrapper).
-func (b *cloudMonitoringBackend) fetchMetricDescriptors(ctx context.Context) ([]gcpMetricDescriptor, error) {
+func (b *cloudMonitoringBackend) fetchMetricDescriptors(ctx context.Context, recordDiscoveryMetrics bool) ([]gcpMetricDescriptor, error) {
 	project, err := b.project()
 	if err != nil {
 		return nil, err
@@ -303,11 +324,19 @@ func (b *cloudMonitoringBackend) fetchMetricDescriptors(ctx context.Context) ([]
 		return nil, fmt.Errorf("metric descriptors returned status %d: %s", resp.StatusCode, string(body[:min(len(body), 1024)]))
 	}
 
+	// Metadata queries share this endpoint but must not enter the discovery histograms.
+	if recordDiscoveryMetrics {
+		recordMetricNamesResponseSize(ctx, "cloud_monitoring", int64(len(body)))
+	}
+
 	var descriptors []gcpMetricDescriptor
 	if err := json.Unmarshal(body, &descriptors); err != nil {
 		return nil, fmt.Errorf("unmarshaling metric descriptors: %w", err)
 	}
 
+	if recordDiscoveryMetrics {
+		recordMetricNames(ctx, "cloud_monitoring", len(descriptors))
+	}
 	return descriptors, nil
 }
 
@@ -603,4 +632,16 @@ func mapGCPMetricKind(metricKind, valueType string) promv1.MetricType {
 	default:
 		return promv1.MetricTypeUnknown
 	}
+}
+
+// defaultDiscoveryRange fills in a missing end with now and a missing start
+// with one hour before the end, so an end-only range never starts after it.
+func defaultDiscoveryRange(start, end time.Time) (time.Time, time.Time) {
+	if end.IsZero() {
+		end = time.Now()
+	}
+	if start.IsZero() {
+		start = end.Add(-time.Hour)
+	}
+	return start, end
 }

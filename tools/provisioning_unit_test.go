@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	mcpgrafana "github.com/grafana/mcp-grafana"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
 )
 
 // repositoryListFixture mirrors a trimmed real response from
@@ -127,6 +127,7 @@ func TestListProvisioningRepositories_DefaultNamespace(t *testing.T) {
 // namespace flows into the repositories path without any explicit argument.
 func TestListProvisioningRepositories_NamespaceFromSettings(t *testing.T) {
 	var capturedPath string
+	isolateFrontendSettings(t)
 	ts := httptest.NewServer(withFrontendSettings("stacks-123", func(w http.ResponseWriter, r *http.Request) {
 		capturedPath = r.URL.Path
 		w.Header().Set("Content-Type", "application/json")

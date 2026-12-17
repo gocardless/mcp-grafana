@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -12,18 +13,24 @@ import (
 
 	"github.com/grafana/grafana-openapi-client-go/models"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
-	mcpgrafana "github.com/grafana/mcp-grafana"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
 )
 
 // openSearchBackend handles queries to an OpenSearch datasource via the
 // Grafana /api/ds/query endpoint, which routes through the OpenSearch
 // plugin backend. This ensures proper authentication (including AWS SigV4).
+// Query DSL, which that query model can't express, goes through the plugin's
+// _msearch resource handler instead; see searchViaResource.
 type openSearchBackend struct {
 	httpClient      *http.Client
 	baseURL         string
 	datasourceUID   string
 	configuredIndex string
-	timeField       string
+	// interval is the datasource's index interval, set when its index
+	// pattern is time-based, e.g. "Daily" for [logstash-]YYYY.MM.DD.
+	interval  string
+	timeField string
+	logs      esLogFields
 }
 
 func newOpenSearchBackend(ctx context.Context, ds *models.DataSource) (*openSearchBackend, error) {
@@ -37,16 +44,19 @@ func newOpenSearchBackend(ctx context.Context, ds *models.DataSource) (*openSear
 
 	client := &http.Client{
 		Transport:     transport,
-		Timeout:       30 * time.Second,
+		Timeout:       cfg.TimeoutOr(mcpgrafana.DefaultGrafanaClientTimeout),
 		CheckRedirect: refuseRedirect,
 	}
 
 	// The OpenSearch plugin stores the index pattern in jsonData.database,
 	// not in the top-level database field.
-	configuredIndex := ""
+	configuredIndex, interval := "", ""
 	if jsonData, ok := ds.JSONData.(map[string]interface{}); ok {
 		if db, ok := jsonData["database"].(string); ok {
 			configuredIndex = db
+		}
+		if iv, ok := jsonData["interval"].(string); ok {
+			interval = iv
 		}
 	}
 
@@ -55,8 +65,14 @@ func newOpenSearchBackend(ctx context.Context, ds *models.DataSource) (*openSear
 		baseURL:         baseURL,
 		datasourceUID:   ds.UID,
 		configuredIndex: configuredIndex,
+		interval:        interval,
 		timeField:       timeFieldFromDataSource(ds),
+		logs:            logFieldsFromDataSource(ds),
 	}, nil
+}
+
+func (b *openSearchBackend) logFields() esLogFields {
+	return b.logs
 }
 
 // indexMatchesPattern reports whether the given index is compatible with the
@@ -86,6 +102,10 @@ func (b *openSearchBackend) Search(ctx context.Context, index, query string, sta
 	// for incompatible indices would silently return no results.
 	if b.configuredIndex != "" && !indexMatchesPattern(b.configuredIndex, index) {
 		return nil, fmt.Errorf("the requested index %q is not compatible with this datasource's configured index pattern %q; use an index that matches the pattern or choose a different datasource", index, b.configuredIndex)
+	}
+
+	if isQueryDSL(query) {
+		return b.searchViaResource(ctx, index, query, startTime, endTime, limit)
 	}
 
 	// Determine time range
@@ -129,7 +149,7 @@ func (b *openSearchBackend) Search(ctx context.Context, index, query string, sta
 		"format":     "table",
 	})
 
-	result, err := doDSQueryWithLimit(ctx, b.httpClient, b.baseURL, payload, 48*1024*1024)
+	result, err := doDSQueryWithLimit(ctx, b.httpClient, b.baseURL, payload, rawDocumentResponseLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -142,8 +162,58 @@ func (b *openSearchBackend) Search(ctx context.Context, index, query string, sta
 		return nil, fmt.Errorf("opensearch query error: %s", queryResult.Error.Error())
 	}
 
-	return framesToDocuments(queryResult.Frames, b.timeField)
+	return framesToDocuments(queryResult.Frames, b.timeField, false)
 }
+
+// searchViaResource runs Query DSL through the plugin's _msearch resource
+// handler, which forwards the request to OpenSearch with the datasource's
+// own authentication. The plugin's /api/ds/query query model has no raw DSL
+// mode, so this is the one OpenSearch path that doesn't go through Grafana's
+// query service.
+//
+// /api/ds/query always searches the configured index, whatever index was
+// requested. The handler instead forwards the index it is given, and
+// indexMatchesPattern only checks that the requested index is compatible with
+// the configured one: it accepts a comma-separated list, a cross-cluster
+// expression such as logs-*:*, and a wider pattern than an exact name. So the
+// search is pinned to the configured index, as on /api/ds/query. The time
+// range and sort follow the plugin's own requests.
+func (b *openSearchBackend) searchViaResource(ctx context.Context, index, query string, startTime, endTime time.Time, limit int) ([]ElasticsearchDocument, error) {
+	// The plugin expands a time-based pattern such as [logstash-]YYYY.MM.DD
+	// into the indices of the time range, which _msearch can't do.
+	if b.interval != "" {
+		return nil, fmt.Errorf("query DSL is not supported for a datasource with a time-based index pattern (%s, %q); use Lucene query syntax", b.interval, b.configuredIndex)
+	}
+	if b.configuredIndex != "" {
+		index = b.configuredIndex
+	}
+
+	body := esSearchQuery{
+		query:            query,
+		startTime:        startTime,
+		endTime:          endTime,
+		size:             limit,
+		timeField:        b.timeField,
+		sortUnmappedType: "boolean",
+		rangeEpochMillis: true,
+	}.build()
+	// Results hold whole documents, so the limit is that of /api/ds/query.
+	docs, err := executeMSearchWithLimit(ctx, b.httpClient, b.baseURL+"/api/datasources/uid/"+url.PathEscape(b.datasourceUID)+"/resources/_msearch", index, body, b.timeField, rawDocumentResponseLimit)
+	if err != nil {
+		return nil, fmt.Errorf("querying OpenSearch: %w", err)
+	}
+	for i := range docs {
+		if docs[i].Timestamp == "" {
+			// The time field is a nested path or holds an array of values.
+			docs[i].Timestamp = sourceTimestamp(docs[i].Source, b.timeField)
+		}
+	}
+	return docs, nil
+}
+
+// rawDocumentResponseLimit caps /api/ds/query responses holding raw_document
+// frames, which carry whole documents.
+const rawDocumentResponseLimit = 48 * 1024 * 1024
 
 // framesToDocuments converts the OpenSearch plugin's raw_document
 // frame response to ElasticsearchDocument objects.
@@ -151,7 +221,11 @@ func (b *openSearchBackend) Search(ctx context.Context, index, query string, sta
 // The OpenSearch plugin returns a single frame with one column (named after the refId)
 // of type json.RawMessage. Each value in that column is a complete document object
 // containing _id, _index, _type, the configured time field (as array), and all source fields.
-func framesToDocuments(frames data.Frames, timeField string) ([]ElasticsearchDocument, error) {
+//
+// keepUnderscored keeps unknown `_` prefixed keys as source fields. The
+// Elasticsearch plugin adds no metadata keys beyond _id, _index and _type, so
+// any other such key is a source field.
+func framesToDocuments(frames data.Frames, timeField string, keepUnderscored bool) ([]ElasticsearchDocument, error) {
 	if len(frames) == 0 {
 		return []ElasticsearchDocument{}, nil
 	}
@@ -213,18 +287,28 @@ func framesToDocuments(frames data.Frames, timeField string) ([]ElasticsearchDoc
 						if ts, ok := arr[0].(string); ok {
 							doc.Timestamp = ts
 							doc.Source[key] = ts
+						} else {
+							doc.Source[key] = arr[0]
 						}
 					} else if ts, ok := val.(string); ok {
 						doc.Timestamp = ts
 						doc.Source[key] = ts
+					} else {
+						// e.g. epoch milliseconds; keep the value rather than dropping it.
+						doc.Source[key] = val
 					}
-				} else if strings.HasPrefix(key, "_") {
+				} else if strings.HasPrefix(key, "_") && !keepUnderscored {
 					// Skip unknown `_` prefixed metadata fields
 					continue
 				} else {
 					doc.Source[key] = val
 				}
 			}
+		}
+		if doc.Timestamp == "" {
+			// The time field holds a number (epoch milliseconds) or is a
+			// nested path.
+			doc.Timestamp = sourceTimestamp(doc.Source, timeField)
 		}
 
 		documents = append(documents, doc)

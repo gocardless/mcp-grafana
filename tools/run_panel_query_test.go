@@ -3,10 +3,11 @@
 package tools
 
 import (
+	"net/http/httptest"
 	"testing"
 	"time"
 
-	"github.com/grafana/mcp-grafana/tools/sql"
+	"github.com/grafana/mcp-grafana/v2/tools/sql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -27,19 +28,26 @@ func testTemplateVariableValues(variables map[string]string) templateVariableVal
 }
 
 func substituteTemplateVariables(query string, variables map[string]string) string {
-	return substituteTemplateVariableValues(query, testTemplateVariableValues(variables))
+	return newVariableInterpolator(testTemplateVariableValues(variables), nil).interpolate(query)
 }
 
 func substituteTemplateVariablesInMap(target map[string]interface{}, variables map[string]string) map[string]interface{} {
-	return substituteTemplateVariablesInMapWithValues(target, testTemplateVariableValues(variables))
+	return newVariableInterpolator(testTemplateVariableValues(variables), nil).interpolateTarget(target)
 }
 
 func substituteTemplateVariablesInSlice(slice []interface{}, variables map[string]string) []interface{} {
-	return substituteTemplateVariablesInSliceWithValues(slice, testTemplateVariableValues(variables))
+	return newVariableInterpolator(testTemplateVariableValues(variables), nil).interpolateValue(slice).([]interface{})
 }
 
 func extractTemplateVariables(db map[string]interface{}) map[string]string {
-	return firstTemplateVariableValues(extractTemplateVariableValues(db))
+	in := newDashboardInterpolator(db, nil)
+	first := make(map[string]string)
+	for name := range in.values {
+		if value, ok := in.firstValue(name); ok {
+			first[name] = value
+		}
+	}
+	return first
 }
 
 func TestFindPanelByIDForRunPanelQuery(t *testing.T) {
@@ -297,7 +305,9 @@ func TestExtractPanelInfo(t *testing.T) {
 			wantErr:    false,
 		},
 		{
-			name: "panel with no datasource",
+			// Grafana runs such a panel on the default datasource (schema 36
+			// migrates a null reference to the default datasource's ref).
+			name: "panel with no datasource uses the default",
 			panel: map[string]interface{}{
 				"id":    7,
 				"title": "No Datasource",
@@ -306,6 +316,47 @@ func TestExtractPanelInfo(t *testing.T) {
 						"expr": "up",
 					},
 				},
+			},
+			wantQuery: "up",
+			wantDSUID: "default",
+		},
+		{
+			name: "null panel datasource uses the default",
+			panel: map[string]interface{}{
+				"id":         7,
+				"datasource": nil,
+				"targets":    []interface{}{map[string]interface{}{"expr": "up"}},
+			},
+			wantQuery: "up",
+			wantDSUID: "default",
+		},
+		{
+			// Dashboards saved before schema 33 reference datasources by name.
+			name: "legacy datasource name",
+			panel: map[string]interface{}{
+				"id":         8,
+				"datasource": "Prometheus",
+				"targets":    []interface{}{map[string]interface{}{"expr": "up"}},
+			},
+			wantQuery: "up",
+			wantDSUID: "Prometheus",
+		},
+		{
+			name: "legacy target datasource name wins over the panel's",
+			panel: map[string]interface{}{
+				"id":         9,
+				"datasource": "-- Mixed --",
+				"targets":    []interface{}{map[string]interface{}{"expr": "up", "datasource": "$ds"}},
+			},
+			wantQuery: "up",
+			wantDSUID: "$ds",
+		},
+		{
+			name: "mixed panel with an unreferenced target",
+			panel: map[string]interface{}{
+				"id":         10,
+				"datasource": "-- Mixed --",
+				"targets":    []interface{}{map[string]interface{}{"expr": "up"}},
 			},
 			wantErr:     true,
 			errContains: "could not determine datasource",
@@ -694,7 +745,7 @@ func TestSubstituteTemplateVariableValuesSQLString(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, substituteTemplateVariableValues(tt.query, tt.variables))
+			assert.Equal(t, tt.want, newVariableInterpolator(tt.variables, nil).interpolate(tt.query))
 		})
 	}
 }
@@ -827,28 +878,70 @@ func TestSubstituteGrafanaMacros(t *testing.T) {
 			expected: "increase(requests[1h30m])",
 		},
 		{
+			name:     "range_keeps_seconds",
+			query:    "increase(requests[$__range])",
+			duration: 90 * time.Second,
+			expected: "increase(requests[1m30s])",
+		},
+		{
+			name:     "range_keeps_minutes_and_seconds",
+			query:    "increase(requests[$__range])",
+			duration: 2*time.Hour + 30*time.Minute + 45*time.Second,
+			expected: "increase(requests[2h30m45s])",
+		},
+		{
+			name:     "interval_matches_interval_ms",
+			query:    "rate(requests[$__interval]) * $__interval_ms",
+			duration: 3 * time.Hour,
+			expected: "rate(requests[2m]) * 120000", // 10800/100 = 108s, rounded to 2m
+		},
+		{
 			name:     "rate_interval",
 			query:    "rate(requests[$__rate_interval])",
 			duration: time.Hour,
 			expected: "rate(requests[1m])",
 		},
 		{
+			name:     "rate_interval_ms_not_corrupted_by_rate_interval",
+			query:    "rate(x[$__rate_interval]) * $__rate_interval_ms",
+			duration: time.Hour,
+			expected: "rate(x[1m]) * 60000",
+		},
+		{
+			name:     "rate_interval_ms_braced",
+			query:    "timestamp(up) - ${__rate_interval_ms}",
+			duration: time.Hour,
+			expected: "timestamp(up) - 60000",
+		},
+		{
 			name:     "interval_1_hour",
 			query:    "rate(requests[$__interval])",
 			duration: time.Hour,
-			expected: "rate(requests[36s])", // 3600/100 = 36s
+			expected: "rate(requests[30s])", // 3600/100 = 36s, rounded to 30s
 		},
 		{
 			name:     "interval_braced",
 			query:    "rate(requests[${__interval}])",
 			duration: time.Hour,
-			expected: "rate(requests[36s])",
+			expected: "rate(requests[30s])",
+		},
+		{
+			name:     "auto",
+			query:    `count_over_time({job="x"}[$__auto])`,
+			duration: time.Hour,
+			expected: `count_over_time({job="x"}[30s])`,
+		},
+		{
+			name:     "auto_braced",
+			query:    `count_over_time({job="x"}[${__auto}])`,
+			duration: time.Hour,
+			expected: `count_over_time({job="x"}[30s])`,
 		},
 		{
 			name:     "interval_ms",
 			query:    "timestamp(up) - $__interval_ms",
 			duration: time.Hour,
-			expected: "timestamp(up) - 36000", // 36s = 36000ms
+			expected: "timestamp(up) - 30000", // 30s = 30000ms
 		},
 		{
 			name:     "multiple_macros",
@@ -863,10 +956,10 @@ func TestSubstituteGrafanaMacros(t *testing.T) {
 			expected: "up{job='api'}",
 		},
 		{
-			name:     "short_duration_floor_to_1s",
+			name:     "short_duration_sub_second",
 			query:    "rate(x[$__interval])",
-			duration: 30 * time.Second, // 30s/100 = 0.3s, floors to 1s
-			expected: "rate(x[1s])",
+			duration: 30 * time.Second, // 30s/100 = 0.3s, rounded to 200ms
+			expected: "rate(x[200ms])",
 		},
 		{
 			name:     "range_s_macro",
@@ -908,7 +1001,7 @@ func TestSubstituteGrafanaMacros(t *testing.T) {
 			name:     "interval_ms_braced",
 			query:    "timestamp(up) - ${__interval_ms}",
 			duration: time.Hour,
-			expected: "timestamp(up) - 36000",
+			expected: "timestamp(up) - 30000",
 		},
 	}
 
@@ -916,10 +1009,156 @@ func TestSubstituteGrafanaMacros(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			start := time.Now()
 			end := start.Add(tt.duration)
-			result := substituteGrafanaMacros(tt.query, start, end)
+			result := substituteGrafanaMacros(tt.query, start, end, intervalOptions{})
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+// Expected values come from Grafana's rangeutil.calculateInterval with 100 data points.
+func TestSubstituteGrafanaMacrosRoundsInterval(t *testing.T) {
+	day := 24 * time.Hour
+	tests := []struct {
+		span     time.Duration
+		interval string
+		ms       string
+	}{
+		{30 * time.Second, "200ms", "200"},
+		{5 * time.Minute, "2s", "2000"},
+		{14 * time.Minute, "10s", "10000"},
+		{30 * time.Minute, "20s", "20000"},
+		{time.Hour, "30s", "30000"},
+		{3 * time.Hour, "2m", "120000"},
+		{6 * time.Hour, "5m", "300000"},
+		{day, "15m", "900000"},
+		{7 * day, "2h", "7200000"},
+		{30 * day, "6h", "21600000"},
+		{90 * day, "12h", "43200000"},
+		{365 * day, "1d", "86400000"},
+		{730 * day, "7d", "604800000"},
+	}
+	start := time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC)
+	for _, tt := range tests {
+		t.Run(tt.span.String(), func(t *testing.T) {
+			got := substituteGrafanaMacros("$__interval ${__interval_ms} $__auto", start, start.Add(tt.span), intervalOptions{})
+			assert.Equal(t, tt.interval+" "+tt.ms+" "+tt.interval, got)
+		})
+	}
+}
+
+// Expected values come from Grafana's rangeutil.calculateInterval(range, maxDataPoints, lowerLimit).
+func TestSubstituteGrafanaMacrosIntervalOptions(t *testing.T) {
+	tests := []struct {
+		name    string
+		span    time.Duration
+		options intervalOptions
+		want    string
+	}{
+		{"fallback data points", time.Hour, intervalOptions{}, "30s 30000"},
+		{"panel max data points", time.Hour, intervalOptions{maxDataPoints: 1000}, "5s 5000"},
+		{"panel max data points short range", 5 * time.Minute, intervalOptions{maxDataPoints: 1000}, "200ms 200"},
+		{"min interval raises", time.Hour, intervalOptions{minInterval: "1m"}, "1m 60000"},
+		{"min interval below calculated", time.Hour, intervalOptions{minInterval: "10s"}, "30s 30000"},
+		{"prometheus 15s on 5m", 5 * time.Minute, intervalOptions{minInterval: "15s"}, "15s 15000"},
+		{"both", time.Hour, intervalOptions{maxDataPoints: 1000, minInterval: "10s"}, "10s 10000"},
+	}
+	start := time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := substituteGrafanaMacros("$__interval ${__interval_ms}", start, start.Add(tt.span), tt.options)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// Precedence follows SceneQueryRunner.prepareRequests: the panel's min interval,
+// else the datasource's (Prometheus timeInterval or 15s, SQL timeInterval or 1m).
+func TestIntervalOptionsLowerLimit(t *testing.T) {
+	tests := []struct {
+		name          string
+		panelInterval string
+		dsType        string
+		jsonData      interface{}
+		want          string
+	}{
+		{"prometheus default", "", "prometheus", nil, "15s"},
+		{"prometheus scrape interval", "", "prometheus", map[string]interface{}{"timeInterval": "30s"}, "30s"},
+		{"panel beats datasource", "1m", "prometheus", map[string]interface{}{"timeInterval": "30s"}, "1m"},
+		{"panel variable", "$min", "prometheus", nil, "2m"},
+		{"postgres default", "", "grafana-postgresql-datasource", nil, "1m"},
+		{"mysql time interval", "", "mysql", map[string]interface{}{"timeInterval": "5m"}, "5m"},
+		{"mssql default", "", "mssql", nil, "1m"},
+		{"loki has none", "", "loki", map[string]interface{}{"timeInterval": "30s"}, ""},
+		{"cloudwatch has none", "", "cloudwatch", nil, ""},
+		{"stackdriver is not prometheus", "", "stackdriver", nil, ""},
+		{"panel on loki", "10s", "loki", nil, "10s"},
+	}
+	interp := newVariableInterpolator(templateVariableValues{"min": {"2m"}}, nil)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := intervalOptions{maxDataPoints: 500, minInterval: tt.panelInterval}.withLowerLimit(interp, tt.dsType, tt.jsonData)
+			assert.Equal(t, float64(500), got.maxDataPoints)
+			assert.Equal(t, tt.want, got.minInterval)
+		})
+	}
+}
+
+// $__rate_interval is calculateRateInterval of the Prometheus data source: the larger of the
+// interval plus one scrape and four scrapes. Wanted values are what Grafana 13.2.4 expanded
+// for the same panels through /api/ds/query. The panel's min interval only floors the
+// interval; the scrape is the query's Min step, else the data source's timeInterval, else 15s.
+func TestSubstituteGrafanaMacrosRateInterval(t *testing.T) {
+	start := time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC)
+	scrape1m := map[string]interface{}{"timeInterval": "1m"}
+	tests := []struct {
+		name          string
+		panelInterval string
+		minStep       string
+		dsType        string
+		jsonData      interface{}
+		points        float64
+		span          time.Duration
+		want          string
+	}{
+		{"15s scrape, short range", "", "", "prometheus", nil, 1000, time.Hour, "rate(x[1m]) 60000"},
+		{"15s scrape, interval above four scrapes", "", "", "prometheus", nil, 1000, 24 * time.Hour, "rate(x[1m15s]) 75000"},
+		{"15s scrape, 7d", "", "", "prometheus", nil, 1000, 7 * 24 * time.Hour, "rate(x[10m15s]) 615000"},
+		{"1m scrape, short range", "", "", "prometheus", scrape1m, 1000, time.Hour, "rate(x[4m]) 240000"},
+		{"1m scrape, 7d", "", "", "prometheus", scrape1m, 1000, 7 * 24 * time.Hour, "rate(x[11m]) 660000"},
+		{"panel 5m, 15s scrape", "5m", "", "prometheus", nil, 1000, time.Hour, "rate(x[5m15s]) 315000"},
+		{"panel 1m, 15s scrape", "1m", "", "prometheus", nil, 1000, 30 * time.Minute, "rate(x[1m15s]) 75000"},
+		{"panel 30s, 1m scrape", "30s", "", "prometheus", scrape1m, 1000, 30 * time.Minute, "rate(x[4m]) 240000"},
+		{"min step 2m beats 1m scrape", "", "2m", "prometheus", scrape1m, 1000, time.Hour, "rate(x[8m]) 480000"},
+		{"min step 30s beats 15s default", "", "30s", "prometheus", nil, 1000, time.Hour, "rate(x[2m]) 120000"},
+		{"min step in seconds", "", "30", "prometheus", nil, 1000, time.Hour, "rate(x[2m]) 120000"},
+		{"min step variable", "", "$step", "prometheus", nil, 1000, time.Hour, "rate(x[2m]) 120000"},
+		{"min step $__interval is the interval", "", "$__interval", "prometheus", nil, 1000, 24 * time.Hour, "rate(x[4m]) 240000"},
+		{"min step ${__interval} is the interval", "", "${__interval}", "prometheus", nil, 1000, 24 * time.Hour, "rate(x[4m]) 240000"},
+		{"min step $__rate_interval falls back", "", "$__rate_interval", "prometheus", scrape1m, 1000, time.Hour, "rate(x[4m]) 240000"},
+		{"unparsed min step falls back", "", ">30s", "prometheus", scrape1m, 1000, time.Hour, "rate(x[4m]) 240000"},
+		{"loki keeps 1m", "", "", "loki", nil, 1000, 7 * 24 * time.Hour, "rate(x[1m]) 60000"},
+		{"loki ignores min step", "", "2m", "loki", nil, 1000, time.Hour, "rate(x[1m]) 60000"},
+	}
+	interp := newVariableInterpolator(templateVariableValues{"step": {"30s"}}, nil)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			options := intervalOptions{maxDataPoints: tt.points, minInterval: tt.panelInterval, minStep: tt.minStep}.withLowerLimit(interp, tt.dsType, tt.jsonData)
+			got := substituteGrafanaMacros("rate(x[$__rate_interval]) ${__rate_interval_ms}", start, start.Add(tt.span), options)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestPanelIntervalOptions(t *testing.T) {
+	v1 := map[string]interface{}{"maxDataPoints": float64(1000), "interval": "1m"}
+	assert.Equal(t, intervalOptions{maxDataPoints: 1000, minInterval: "1m"}, panelIntervalOptions(v1))
+
+	v2 := map[string]interface{}{"data": map[string]interface{}{"spec": map[string]interface{}{
+		"queryOptions": map[string]interface{}{"maxDataPoints": float64(800), "interval": "30s"},
+	}}}
+	assert.Equal(t, intervalOptions{maxDataPoints: 800, minInterval: "30s"}, panelIntervalOptionsV2(v2))
+
+	assert.Equal(t, intervalOptions{}, panelIntervalOptions(map[string]interface{}{"maxDataPoints": nil}))
 }
 
 func TestFormatPrometheusDuration(t *testing.T) {
@@ -935,6 +1174,10 @@ func TestFormatPrometheusDuration(t *testing.T) {
 		{"hours_only", 3 * time.Hour, "3h"},
 		{"hours_and_minutes", 90 * time.Minute, "1h30m"},
 		{"complex", 2*time.Hour + 15*time.Minute, "2h15m"},
+		{"minutes_and_seconds", 90 * time.Second, "1m30s"},
+		{"hours_minutes_and_seconds", time.Hour + 30*time.Second, "1h30s"},
+		{"over_a_day", 25*time.Hour + 36*time.Second, "25h36s"},
+		{"zero", 0, "0s"},
 	}
 
 	for _, tt := range tests {
@@ -1051,10 +1294,10 @@ func TestGeneratePanelQueryHints(t *testing.T) {
 			datasourceType: "prometheus",
 			query:          "rate(http_requests[5m])",
 			containsHints: []string{
-				"No data found",
-				"Time range",
+				"Prometheus query returned no data",
+				"time range",
 				"list_prometheus_metric_names",
-				"Label selectors",
+				"target health",
 			},
 		},
 		{
@@ -1062,8 +1305,8 @@ func TestGeneratePanelQueryHints(t *testing.T) {
 			datasourceType: "loki",
 			query:          "{job=\"app\"} |= \"error\"",
 			containsHints: []string{
-				"No data found",
-				"Time range",
+				"Loki query returned no log entries",
+				"time range",
 				"list_loki_label_names",
 				"query_loki_stats",
 			},
@@ -1157,6 +1400,46 @@ func TestGeneratePanelQueryHints(t *testing.T) {
 	}
 }
 
+func TestGeneratePanelQueryHintsGroups(t *testing.T) {
+	for _, tc := range []struct {
+		datasource, query string
+		want              []string
+	}{
+		{
+			datasource: "prometheus",
+			query:      "up",
+			want: []string{
+				"The Prometheus query returned no data for the specified time range.",
+				"Possible causes:",
+				"- The metric, labels, time range or scrape target may have no data.",
+				"Try:",
+				"- Check metrics/labels with list_prometheus_metric_names and list_prometheus_label_values.",
+				"- Expand the time range to the last 6h or 24h.",
+				"- Check scrape target health with up{job=\"...\"}.",
+				"- Query executed: up",
+			},
+		},
+		{
+			datasource: "loki",
+			query:      `{job="app"}`,
+			want: []string{
+				"The Loki query returned no log entries for the specified time range.",
+				"Possible causes:",
+				"- The stream selector, time range or filters may not match available logs.",
+				"Try:",
+				"- Check labels with list_loki_label_names and list_loki_label_values.",
+				"- Check the stream selector with query_loki_stats.",
+				"- Expand the time range to the last 6h or 24h.",
+				`- Query executed: {job="app"}`,
+			},
+		},
+	} {
+		t.Run(tc.datasource, func(t *testing.T) {
+			require.Equal(t, tc.want, generatePanelQueryHints(tc.datasource, tc.query))
+		})
+	}
+}
+
 func TestTruncateString(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -1206,6 +1489,8 @@ func TestNormalizeDatasourceType(t *testing.T) {
 		{"prometheus", "prometheus"},
 		{"Prometheus", "prometheus"},
 		{"PROMETHEUS", "prometheus"},
+		{"grafana-amazonprometheus-datasource", "prometheus"},
+		{"grafana-azureprometheus-datasource", "prometheus"},
 		{"loki", "loki"},
 		{"Loki", "loki"},
 		{"cloudwatch", "cloudwatch"},
@@ -1517,4 +1802,87 @@ func TestSubstituteTemplateVariablesInSlice(t *testing.T) {
 
 	assert.Equal(t, "my-cluster", result[0])
 	assert.Equal(t, "static-value", result[1])
+}
+
+// executeLokiAutoQuery runs a $__auto count query, expanded as runSinglePanelQuery does.
+func executeLokiAutoQuery(t *testing.T, server *httptest.Server, start, end string, options intervalOptions) error {
+	t.Helper()
+	from, err := parseTime(start)
+	require.NoError(t, err)
+	to, err := parseTime(end)
+	require.NoError(t, err)
+	query := substituteGrafanaMacros(`sum(count_over_time({app="a"}[$__auto]))`, from, to, options)
+	_, err = executeLokiQuery(enforceTestCtx(server, false), "loki", query, start, end, options)
+	return err
+}
+
+// Grafana replaces $__auto with the step of a Loki range query, so the step sent to Loki must
+// match the value substituted for $__auto. Otherwise Loki falls back to range/250 and
+// count_over_time windows overlap, counting each line more than once.
+func TestExecuteLokiQuerySendsAutoAsStep(t *testing.T) {
+	server, payload := lokiQueryStub()
+	defer server.Close()
+
+	err := executeLokiAutoQuery(t, server, "2024-01-15T10:00:00Z", "2024-01-15T11:00:00Z", intervalOptions{})
+	require.NoError(t, err)
+	q := (*payload)["queries"].([]interface{})[0].(map[string]interface{})
+	assert.Equal(t, `sum(count_over_time({app="a"}[30s]))`, q["expr"])
+	assert.Equal(t, "30s", q["step"], "step must equal $__auto")
+}
+
+// Over 3h the interval rounds to 2m; the step must match it.
+func TestExecuteLokiQueryStepMatchesFormattedAuto(t *testing.T) {
+	server, payload := lokiQueryStub()
+	defer server.Close()
+
+	err := executeLokiAutoQuery(t, server, "2024-01-15T10:00:00Z", "2024-01-15T13:00:00Z", intervalOptions{})
+	require.NoError(t, err)
+	q := (*payload)["queries"].([]interface{})[0].(map[string]interface{})
+	assert.Equal(t, `sum(count_over_time({app="a"}[2m]))`, q["expr"])
+	assert.Equal(t, "120s", q["step"], "step must equal $__auto")
+}
+
+// Over 24h the interval rounds to 15m; the step must match it.
+func TestExecuteLokiQueryStepMatchesFormattedAuto24h(t *testing.T) {
+	server, payload := lokiQueryStub()
+	defer server.Close()
+
+	err := executeLokiAutoQuery(t, server, "2024-01-15T00:00:00Z", "2024-01-16T00:00:00Z", intervalOptions{})
+	require.NoError(t, err)
+	q := (*payload)["queries"].([]interface{})[0].(map[string]interface{})
+	assert.Equal(t, `sum(count_over_time({app="a"}[15m]))`, q["expr"])
+	assert.Equal(t, "900s", q["step"], "step must equal $__auto")
+}
+
+// Under 150s the interval is sub-second; Grafana's Loki backend sends it as the step unchanged.
+func TestExecuteLokiQuerySubSecondStep(t *testing.T) {
+	server, payload := lokiQueryStub()
+	defer server.Close()
+
+	err := executeLokiAutoQuery(t, server, "2024-01-15T10:00:00Z", "2024-01-15T10:00:30Z", intervalOptions{})
+	require.NoError(t, err)
+	q := (*payload)["queries"].([]interface{})[0].(map[string]interface{})
+	assert.Equal(t, `sum(count_over_time({app="a"}[200ms]))`, q["expr"])
+	assert.Equal(t, "200ms", q["step"], "step must equal $__auto")
+}
+
+// The panel's max data points shrink $__auto, and the step follows it.
+func TestExecuteLokiQueryStepFollowsPanelMaxDataPoints(t *testing.T) {
+	server, payload := lokiQueryStub()
+	defer server.Close()
+
+	err := executeLokiAutoQuery(t, server, "2024-01-15T10:00:00Z", "2024-01-15T11:00:00Z", intervalOptions{maxDataPoints: 1000})
+	require.NoError(t, err)
+	q := (*payload)["queries"].([]interface{})[0].(map[string]interface{})
+	assert.Equal(t, `sum(count_over_time({app="a"}[5s]))`, q["expr"])
+	assert.Equal(t, "5s", q["step"], "step must equal $__auto")
+}
+
+func TestSubstituteGrafanaMacrosPreservesLongerNames(t *testing.T) {
+	start := time.Date(2026, 10, 30, 0, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	for _, name := range []string{"__interval_env", "__range_bucket", "__auto_mode", "__rate_interval_custom", "__interval_ms2", "__interval_ENV"} {
+		query := "$" + name + " ${" + name + "} $__interval"
+		assert.Equal(t, "$"+name+" ${"+name+"} 30s", substituteGrafanaMacros(query, start, end, intervalOptions{}))
+	}
 }

@@ -7,22 +7,24 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/grafana/grafana-openapi-client-go/models"
-	mcpgrafana "github.com/grafana/mcp-grafana"
-	"github.com/grafana/mcp-grafana/tools/sql"
-	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/mark3labs/mcp-go/server"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
+	"github.com/grafana/mcp-grafana/v2/internal/datasource"
+	"github.com/grafana/mcp-grafana/v2/tools/sql"
 )
 
 // queryRunner implements sql.QueryRunner using the tools-internal HTTP helpers.
 type queryRunner struct {
 	client  *http.Client
 	baseURL string
+	maxRows int
 }
 
-func newQueryRunner(ctx context.Context) (sql.QueryRunner, error) {
+func newQueryRunner(ctx context.Context) (*queryRunner, error) {
 	client, baseURL, err := newDSQueryHTTPClient(ctx)
 	if err != nil {
 		return nil, err
@@ -49,7 +51,7 @@ func (qr *queryRunner) RunSQL(ctx context.Context, uid, dsType string, rawSQL st
 	if err != nil {
 		return nil, nil, err
 	}
-	return framesToTabularRows(resp)
+	return framesToTabularRowsWithLimit(resp, qr.maxRows)
 }
 
 func (qr *queryRunner) ResourceRequest(ctx context.Context, uid, path string, body map[string]string) ([]byte, error) {
@@ -124,10 +126,50 @@ func fillDatasourceDefaults(ds *models.DataSource, catalog, database, region *st
 	}
 }
 
-func querySQLHandler(ctx context.Context, args sql.QuerySQLParams) (*sql.SQLQueryResult, error) {
-	ds, err := getDatasourceByUID(ctx, GetDatasourceByUIDParams{UID: args.DatasourceUID})
+// BigQuery uses different datasource settings from the other SQL plugins. Do not
+// let its defaults change the behavior of existing dialects.
+func fillBigQueryDefaults(ds *models.DataSource, database, location *string) {
+	if ds.Type != sql.BigQueryDatasourceType {
+		return
+	}
+	if database != nil && *database == "" {
+		*database = jsonDataString(ds, "defaultProject")
+	}
+	if location != nil && *location == "" {
+		*location = jsonDataString(ds, "processingLocation")
+	}
+}
+
+func formatBigQueryTemplateVariable(values []string, format string) string {
+	name, _, _ := strings.Cut(format, ":")
+	if name != "sqlstring" {
+		return formatTemplateVariable(values, format)
+	}
+	// GoogleSQL supports double-quoted strings with backslash escapes, not
+	// the doubled-apostrophe SQL literals used by the shared formatter.
+	quoted := make([]string, len(values))
+	for i, value := range values {
+		quoted[i] = strconv.Quote(value)
+	}
+	return strings.Join(quoted, ",")
+}
+
+// sqlDatasource resolves the datasource a SQL tool call names.
+func sqlDatasource(ctx context.Context, uid string) (*models.DataSource, error) {
+	if strings.TrimSpace(uid) == "" {
+		return nil, fmt.Errorf("datasourceUid is required; use list_datasources to find SQL datasources")
+	}
+	ds, err := datasource.ByUID(ctx, uid)
 	if err != nil {
 		return nil, fmt.Errorf("looking up datasource: %w", err)
+	}
+	return ds, nil
+}
+
+func querySQLHandler(ctx context.Context, args sql.QuerySQLParams) (*sql.SQLQueryResult, error) {
+	ds, err := sqlDatasource(ctx, args.DatasourceUID)
+	if err != nil {
+		return nil, err
 	}
 
 	dialect, err := sql.DialectFor(ds.Type)
@@ -136,34 +178,20 @@ func querySQLHandler(ctx context.Context, args sql.QuerySQLParams) (*sql.SQLQuer
 	}
 
 	fillDatasourceDefaults(ds, &args.Catalog, &args.Database, &args.Region)
+	fillBigQueryDefaults(ds, nil, &args.Location)
 
-	now := time.Now()
-	fromTime := now.Add(-1 * time.Hour)
-	toTime := now
-
-	if args.Start != "" {
-		parsed, err := parseStartTime(args.Start)
-		if err != nil {
-			return nil, fmt.Errorf("parsing start time: %w", err)
-		}
-		if !parsed.IsZero() {
-			fromTime = parsed
-		}
-	}
-
-	if args.End != "" {
-		parsed, err := parseEndTime(args.End)
-		if err != nil {
-			return nil, fmt.Errorf("parsing end time: %w", err)
-		}
-		if !parsed.IsZero() {
-			toTime = parsed
-		}
+	fromTime, toTime, err := resolveTimeRange(args.Start, args.End)
+	if err != nil {
+		return nil, err
 	}
 
 	processedQuery := args.Query
 	processedQuery = dialect.SubstituteMacros(processedQuery, fromTime, toTime)
-	processedQuery = substituteVariables(processedQuery, args.Variables)
+	variables := make(templateVariableValues, len(args.Variables))
+	for name, value := range args.Variables {
+		variables[name] = []string{value}
+	}
+	processedQuery = newVariableInterpolator(variables, nil).interpolateQuery(processedQuery, ds.Type)
 	processedQuery = dialect.EnforceLimit(processedQuery, args.Limit)
 
 	qr, err := newQueryRunner(ctx)
@@ -172,6 +200,9 @@ func querySQLHandler(ctx context.Context, args sql.QuerySQLParams) (*sql.SQLQuer
 	}
 
 	extra := dialect.ExtraQueryPayloadFields(args)
+	if ds.Type == sql.TrinoDatasourceType {
+		qr.maxRows = sql.TrinoResultLimit(processedQuery, args.Limit)
+	}
 
 	columns, rows, err := qr.RunSQL(ctx, args.DatasourceUID, ds.Type, processedQuery, dialect.DefaultFormat(), fromTime, toTime, extra)
 	if err != nil {
@@ -199,9 +230,9 @@ func querySQLHandler(ctx context.Context, args sql.QuerySQLParams) (*sql.SQLQuer
 }
 
 func listSQLDatabasesHandler(ctx context.Context, args sql.ListSQLDatabasesParams) (*sql.ListSQLDatabasesResult, error) {
-	ds, err := getDatasourceByUID(ctx, GetDatasourceByUIDParams{UID: args.DatasourceUID})
+	ds, err := sqlDatasource(ctx, args.DatasourceUID)
 	if err != nil {
-		return nil, fmt.Errorf("looking up datasource: %w", err)
+		return nil, err
 	}
 
 	dialect, err := sql.DialectFor(ds.Type)
@@ -214,13 +245,14 @@ func listSQLDatabasesHandler(ctx context.Context, args sql.ListSQLDatabasesParam
 		return nil, err
 	}
 
+	fillBigQueryDefaults(ds, &args.Database, nil)
 	return dialect.ListDatabases(ctx, qr, ds.Type, args)
 }
 
 func listSQLTablesHandler(ctx context.Context, args sql.ListSQLTablesParams) (*sql.ListSQLTablesResult, error) {
-	ds, err := getDatasourceByUID(ctx, GetDatasourceByUIDParams{UID: args.DatasourceUID})
+	ds, err := sqlDatasource(ctx, args.DatasourceUID)
 	if err != nil {
-		return nil, fmt.Errorf("looking up datasource: %w", err)
+		return nil, err
 	}
 
 	dialect, err := sql.DialectFor(ds.Type)
@@ -234,14 +266,14 @@ func listSQLTablesHandler(ctx context.Context, args sql.ListSQLTablesParams) (*s
 	}
 
 	fillDatasourceDefaults(ds, &args.Catalog, &args.Database, &args.Region)
-
+	fillBigQueryDefaults(ds, &args.Database, nil)
 	return dialect.ListTables(ctx, qr, ds.Type, args)
 }
 
 func describeSQLTableHandler(ctx context.Context, args sql.DescribeSQLTableParams) (*sql.DescribeSQLTableResult, error) {
-	ds, err := getDatasourceByUID(ctx, GetDatasourceByUIDParams{UID: args.DatasourceUID})
+	ds, err := sqlDatasource(ctx, args.DatasourceUID)
 	if err != nil {
-		return nil, fmt.Errorf("looking up datasource: %w", err)
+		return nil, err
 	}
 
 	dialect, err := sql.DialectFor(ds.Type)
@@ -255,67 +287,54 @@ func describeSQLTableHandler(ctx context.Context, args sql.DescribeSQLTableParam
 	}
 
 	fillDatasourceDefaults(ds, &args.Catalog, &args.Database, &args.Region)
-
+	fillBigQueryDefaults(ds, &args.Database, nil)
 	return dialect.DescribeTable(ctx, qr, ds.Type, args)
 }
 
 var QuerySQL = mcpgrafana.MustTool(
 	"query_sql",
-	`Query a supported SQL datasource (ClickHouse, Snowflake, Athena, MySQL, PostgreSQL, MSSQL) via Grafana.
-
-REQUIRED FIRST: Use list_sql_tables to find tables, then describe_sql_table to see column schemas, then query.
-
-Supports datasource-specific macros: $__timeFilter(column), $__from/$__to, $__interval, ${varname}
-
-Time formats: 'now-1h', '2026-02-02T19:00:00Z', '1738519200000' (Unix ms)
-
-Example: SELECT timestamp, message FROM logs WHERE $__timeFilter(timestamp) LIMIT 100`,
+	"Query ClickHouse, Snowflake, Athena, MySQL, PostgreSQL, MSSQL, BigQuery, or Trino via Grafana. Supports datasource-specific time macros and template variables. BigQuery requires qualified project.dataset.table references; billing uses the datasource project.",
 	querySQLHandler,
-	mcp.WithTitleAnnotation("Query SQL"),
-	mcp.WithIdempotentHintAnnotation(false),
-	mcp.WithReadOnlyHintAnnotation(false),
-	mcp.WithDestructiveHintAnnotation(true),
-	mcp.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.WithTitleAnnotation("Query SQL"),
+	mcpgrafana.WithIdempotentHintAnnotation(false),
+	mcpgrafana.WithReadOnlyHintAnnotation(false),
+	mcpgrafana.WithDestructiveHintAnnotation(true),
+	mcpgrafana.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.RequiresPermissions(datasourceQuery...),
 )
 
 var ListSQLDatabases = mcpgrafana.MustTool(
 	"list_sql_databases",
-	"List databases, schemas, or catalogs from a supported SQL datasource. Returns the organizational units available for use with list_sql_tables. For Athena: omit catalog to list catalogs, or pass catalog to list databases in it.",
+	"List databases, schemas, or catalogs. Athena and Trino: omit catalog to list catalogs; set it to list databases or schemas. BigQuery: list datasets in database (project), defaulting to datasource config.",
 	listSQLDatabasesHandler,
-	mcp.WithTitleAnnotation("List SQL databases"),
-	mcp.WithIdempotentHintAnnotation(true),
-	mcp.WithReadOnlyHintAnnotation(true),
-	mcp.WithDestructiveHintAnnotation(false),
-	mcp.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.WithTitleAnnotation("List SQL databases"),
+	mcpgrafana.WithIdempotentHintAnnotation(true),
+	mcpgrafana.WithReadOnlyHintAnnotation(true),
+	mcpgrafana.WithDestructiveHintAnnotation(false),
+	mcpgrafana.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.RequiresPermissions(datasourceQuery...),
 )
 
 var ListSQLTables = mcpgrafana.MustTool(
 	"list_sql_tables",
-	"START HERE for SQL datasources: List tables from a supported SQL datasource (ClickHouse, Snowflake, Athena, MySQL, PostgreSQL, MSSQL). Returns table names, schemas, and metadata. NEXT: Use describe_sql_table to see column schemas.",
+	"List SQL tables and available metadata. BigQuery returns table/view names only; schema is the required dataset and database is the project.",
 	listSQLTablesHandler,
-	mcp.WithTitleAnnotation("List SQL tables"),
-	mcp.WithIdempotentHintAnnotation(true),
-	mcp.WithReadOnlyHintAnnotation(true),
-	mcp.WithDestructiveHintAnnotation(false),
-	mcp.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.WithTitleAnnotation("List SQL tables"),
+	mcpgrafana.WithIdempotentHintAnnotation(true),
+	mcpgrafana.WithReadOnlyHintAnnotation(true),
+	mcpgrafana.WithDestructiveHintAnnotation(false),
+	mcpgrafana.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.RequiresPermissions(datasourceQuery...),
 )
 
 var DescribeSQLTable = mcpgrafana.MustTool(
 	"describe_sql_table",
-	"Get column schema for a table in a supported SQL datasource (ClickHouse, Snowflake, Athena, MySQL, PostgreSQL, MSSQL). NEXT: Use query_sql with discovered column names.",
+	"Describe SQL columns: names, types, and available metadata. BigQuery includes nested field paths and descriptions; schema is the required dataset and database is the project.",
 	describeSQLTableHandler,
-	mcp.WithTitleAnnotation("Describe SQL table"),
-	mcp.WithIdempotentHintAnnotation(true),
-	mcp.WithReadOnlyHintAnnotation(true),
-	mcp.WithDestructiveHintAnnotation(false),
-	mcp.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.WithTitleAnnotation("Describe SQL table"),
+	mcpgrafana.WithIdempotentHintAnnotation(true),
+	mcpgrafana.WithReadOnlyHintAnnotation(true),
+	mcpgrafana.WithDestructiveHintAnnotation(false),
+	mcpgrafana.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.RequiresPermissions(datasourceQuery...),
 )
-
-func AddSQLTools(s *server.MCPServer, enableQueryTools bool) {
-	if enableQueryTools {
-		QuerySQL.Register(s)
-	}
-	ListSQLDatabases.Register(s)
-	ListSQLTables.Register(s)
-	DescribeSQLTable.Register(s)
-}

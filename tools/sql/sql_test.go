@@ -49,12 +49,51 @@ func TestEnforceSQLLimit(t *testing.T) {
 		{"trailing semicolon", "SELECT * FROM t;", 100, "SELECT * FROM t LIMIT 100"},
 		{"case insensitive", "SELECT * FROM t limit 50", 100, "SELECT * FROM t limit 50"},
 		{"negative uses default", "SELECT * FROM t", -1, "SELECT * FROM t LIMIT 100"},
+		{"trailing line comment", "SELECT * FROM t -- c", 100, "SELECT * FROM t -- c\nLIMIT 100"},
+		{"trailing hash comment", "SELECT * FROM t # c", 100, "SELECT * FROM t # c\nLIMIT 100"},
+		{"trailing slash comment", "SELECT * FROM t // c", 100, "SELECT * FROM t // c\nLIMIT 100"},
+		{"comment on earlier line", "SELECT * -- c\nFROM t", 100, "SELECT * -- c\nFROM t LIMIT 100"},
+		{"limit in line comment", "-- LIMIT 10\nSELECT * FROM t", 100, "-- LIMIT 10\nSELECT * FROM t LIMIT 100"},
+		{"limit in block comment", "SELECT * /* LIMIT 10 */ FROM t", 100, "SELECT * /* LIMIT 10 */ FROM t LIMIT 100"},
+		{"limit in string literal", "SELECT * FROM t WHERE msg = 'LIMIT 5'", 100, "SELECT * FROM t WHERE msg = 'LIMIT 5' LIMIT 100"},
+		{"limit only in CTE", "WITH x AS (SELECT id FROM t LIMIT 3) SELECT * FROM t", 100, "WITH x AS (SELECT id FROM t LIMIT 3) SELECT * FROM t LIMIT 100"},
+		{"subquery limit above max kept", "SELECT count(*) FROM (SELECT id FROM t LIMIT 5000) s", 100, "SELECT count(*) FROM (SELECT id FROM t LIMIT 5000) s LIMIT 100"},
+		{"outer limit capped, inner kept", "SELECT * FROM (SELECT id FROM t LIMIT 5000) s LIMIT 5000", 100, "SELECT * FROM (SELECT id FROM t LIMIT 5000) s LIMIT 1000"},
+		{"limit with offset", "SELECT * FROM t LIMIT 5000 OFFSET 10", 100, "SELECT * FROM t LIMIT 1000 OFFSET 10"},
+		{"escaped quote in string", "SELECT * FROM t WHERE a = 'it''s' LIMIT 50", 100, "SELECT * FROM t WHERE a = 'it''s' LIMIT 50"},
+		{"limit in slash comment", "SELECT * FROM t // LIMIT 10", 100, "SELECT * FROM t // LIMIT 10\nLIMIT 100"},
+		{"limit capped before slash comment", "SELECT * FROM t LIMIT 5000 // LIMIT 1", 100, "SELECT * FROM t LIMIT 1000 // LIMIT 1"},
+		{"every top-level limit capped", "SELECT * FROM t LIMIT 5000 UNION ALL SELECT * FROM u LIMIT 1", 100, "SELECT * FROM t LIMIT 1000 UNION ALL SELECT * FROM u LIMIT 1"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := EnforceSQLLimit(tt.query, tt.limit, DefaultSQLLimit, MaxSQLLimit)
 			assert.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+func TestReplaceWholeMacros(t *testing.T) {
+	values := map[string]string{"from": "1", "to": "2", "interval": "3", "interval_ms": "3000"}
+
+	tests := []struct {
+		name     string
+		query    string
+		expected string
+	}{
+		{"whole tokens are replaced", "$__from $__to $__interval $__interval_ms", "1 2 3 3000"},
+		{"plugin macros sharing a prefix are untouched", "$__fromTime $__toTime $__toTime_ms $__interval_s $__timeInterval(ts)", "$__fromTime $__toTime $__toTime_ms $__interval_s $__timeInterval(ts)"},
+		{"variable sharing a prefix is untouched", "SELECT $__to_date, $__to", "SELECT $__to_date, 2"},
+		{"punctuation and end of query", "t > $__from/1000 AND t < ($__to) AND t <= $__to", "t > 1/1000 AND t < (2) AND t <= 2"},
+		{"braced template form is not a macro", "${__from} ${__to:date}", "${__from} ${__to:date}"},
+		{"unknown macro is untouched", "$__timeFilter(ts) $__unknown", "$__timeFilter(ts) $__unknown"},
+		{"no macros", "SELECT 1", "SELECT 1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, replaceWholeMacros(tt.query, values))
 		})
 	}
 }
@@ -175,6 +214,10 @@ func TestMySQLSubstituteMacros(t *testing.T) {
 		assert.NotContains(t, result, "$__interval")
 		assert.NotContains(t, result, "s")
 	})
+	t.Run("macro prefixes stay intact", func(t *testing.T) {
+		result := d.SubstituteMacros("SELECT $__to_date, $__to", from, to)
+		assert.Equal(t, "SELECT $__to_date, 1767229200000", result)
+	})
 }
 
 func TestPostgresSubstituteMacros(t *testing.T) {
@@ -184,18 +227,31 @@ func TestPostgresSubstituteMacros(t *testing.T) {
 
 	t.Run("timeFilter", func(t *testing.T) {
 		result := d.SubstituteMacros("SELECT * FROM t WHERE $__timeFilter(ts)", from, to)
-		assert.Contains(t, result, "ts BETWEEN '2026-01-01 00:00:00' AND '2026-01-01 01:00:00'")
+		assert.Contains(t, result, "ts BETWEEN '2026-01-01T00:00:00Z' AND '2026-01-01T01:00:00Z'")
 		assert.NotContains(t, result, "$__timeFilter")
 	})
 
-	t.Run("timeFrom uses timestamp cast", func(t *testing.T) {
-		result := d.SubstituteMacros("SELECT * FROM t WHERE ts > $__timeFrom()", from, to)
-		assert.Contains(t, result, "'2026-01-01 00:00:00'::timestamp")
+	// Like Grafana, the bounds are UTC instants: a literal without a zone
+	// would be read in the server's TimeZone for timestamptz columns.
+	t.Run("timeFilter keeps the zone and milliseconds", func(t *testing.T) {
+		ny := time.FixedZone("EST", -5*3600)
+		result := d.SubstituteMacros("SELECT * FROM t WHERE $__timeFilter(ts)",
+			time.Date(2025, 12, 31, 19, 0, 0, 465e6, ny), time.Date(2025, 12, 31, 20, 0, 0, 465e6, ny))
+		assert.Equal(t, "SELECT * FROM t WHERE ts BETWEEN '2026-01-01T00:00:00.465Z' AND '2026-01-01T01:00:00.465Z'", result)
+	})
+
+	t.Run("timeFrom and timeTo are untyped UTC literals", func(t *testing.T) {
+		result := d.SubstituteMacros("SELECT * FROM t WHERE ts > $__timeFrom() AND ts < $__timeTo()", from, to)
+		assert.Equal(t, "SELECT * FROM t WHERE ts > '2026-01-01T00:00:00Z' AND ts < '2026-01-01T01:00:00Z'", result)
 	})
 
 	t.Run("interval is bare integer", func(t *testing.T) {
 		result := d.SubstituteMacros("SELECT $__interval AS i", from, to)
 		assert.NotContains(t, result, "$__interval")
+	})
+	t.Run("macro prefixes stay intact", func(t *testing.T) {
+		result := d.SubstituteMacros("SELECT $__to_date, $__to", from, to)
+		assert.Equal(t, "SELECT $__to_date, 1767229200000", result)
 	})
 }
 
@@ -220,6 +276,10 @@ func TestMSSQLSubstituteMacros(t *testing.T) {
 		result := d.SubstituteMacros("SELECT $__from, $__to", from, to)
 		assert.NotContains(t, result, "$__from")
 		assert.NotContains(t, result, "$__to")
+	})
+	t.Run("macro prefixes stay intact", func(t *testing.T) {
+		result := d.SubstituteMacros("SELECT $__to_date, $__to", from, to)
+		assert.Equal(t, "SELECT $__to_date, 1767229200000", result)
 	})
 }
 

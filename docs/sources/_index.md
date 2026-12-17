@@ -8,7 +8,7 @@ keywords:
   - Grafana
   - AI
   - LLM
-weight: 1
+weight: 20
 aliases:
   - /docs/grafana-cloud/machine-learning/mcp/
 ---
@@ -17,7 +17,7 @@ aliases:
 
 This documentation helps you install and run the open source [Grafana MCP server](https://github.com/grafana/mcp-grafana), connect MCP-compatible clients, and configure authentication, transports, and tools.
 
-The Grafana MCP server is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/docs/getting-started/intro) server that gives AI assistants and LLM clients access to your Grafana instance. You can query metrics and logs, search and manage dashboards, manage alert rules, work with Grafana Incident and Sift, and generate deeplinks to Grafana resources.
+The Grafana MCP server is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/docs/getting-started/intro) server that gives AI assistants and LLM clients access to your Grafana instance. You can query metrics and logs, search and manage dashboards, manage alert rules, work with Grafana Incident, and generate deeplinks to Grafana resources.
 
 ## Choose the right Grafana MCP option
 
@@ -32,11 +32,11 @@ Use this documentation for the open source server. For Grafana Cloud's hosted MC
 
 ## Overview
 
-Use the Grafana MCP server to let your preferred MCP-compatible client (for example, Claude Desktop, Cursor, or VS Code with Copilot) talk to Grafana. The server exposes tools for dashboards, datasources (Prometheus, Loki, and others), alerting, incidents, OnCall, and more. You configure which tools are enabled and how the server connects to Grafana (authentication and transport).
+Use the Grafana MCP server to let your preferred MCP-compatible client (for example, Claude Desktop, Cursor, or VS Code with Copilot) talk to Grafana. The server exposes tools for dashboards, data sources (Prometheus, Loki, and others), alerting, incidents, OnCall, and more. You configure which tools are enabled and how the server connects to Grafana (authentication and transport).
 
 ## Quick start
 
-This quick start requires [uv](https://docs.astral.sh/uv/getting-started/installation/). Add this to your MCP client configuration (for example Claude Desktop or Cursor):
+This quick start requires [uv](https://docs.astral.sh/uv/getting-started/installation/). Add this to your MCP client configuration (for example, Claude Desktop or Cursor):
 
 ```json
 {
@@ -46,18 +46,20 @@ This quick start requires [uv](https://docs.astral.sh/uv/getting-started/install
       "args": ["mcp-grafana"],
       "env": {
         "GRAFANA_URL": "http://localhost:3000",
-        "GRAFANA_SERVICE_ACCOUNT_TOKEN": "<your service account token>"
+        "GRAFANA_SERVICE_ACCOUNT_TOKEN": "<SERVICE_ACCOUNT_TOKEN>"
       }
     }
   }
 }
 ```
 
-When using this open source server with Grafana Cloud, set `GRAFANA_URL` to your instance URL (for example `https://myinstance.grafana.net`). Refer to [Clients](clients/) and [Set up](set-up/) for next steps.
+When using this open source server with Grafana Cloud, set `GRAFANA_URL` to your instance URL (for example, `https://myinstance.grafana.net`). Refer to [Clients](clients/) and [Set up](set-up/) for next steps.
 
-Grafana **9.0 or later** is required for full functionality. Some features, particularly datasource-related operations, may not work correctly with earlier versions due to missing API endpoints.
+Grafana **9.0 or later** is required for full functionality. Some features, particularly data source operations, may not work correctly with earlier versions because they rely on API endpoints those versions don't have.
 
 ## Explore the docs
+
+The documentation is organized into these sections:
 
 - [Clients](clients/) – Cursor, Claude Desktop, VS Code, and more.
 - [Set up](set-up/) – uvx, Docker, binary, Helm, and [client configuration examples](set-up/client-configuration-examples/).

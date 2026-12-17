@@ -14,9 +14,10 @@ import (
 
 	"github.com/grafana/grafana-openapi-client-go/client"
 	"github.com/grafana/grafana-openapi-client-go/models"
-	mcpgrafana "github.com/grafana/mcp-grafana"
-	datasourceschemas "github.com/grafana/mcp-grafana/tools/datasource_schemas"
-	"github.com/mark3labs/mcp-go/mcp"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
+	"github.com/grafana/mcp-grafana/v2/internal/datasource"
+	datasourceschemas "github.com/grafana/mcp-grafana/v2/tools/datasource_schemas"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -262,6 +263,44 @@ func TestGetDatasource_RoutesToName(t *testing.T) {
 	assert.Equal(t, "test-uid", result.UID)
 }
 
+// newNameMissServer serves a Grafana where the name lookup misses: the
+// name endpoint returns 404 and frontend settings list no datasources.
+// uidDS, when non-nil, is served from the UID endpoint.
+func newNameMissServer(t *testing.T, uidDS *models.DataSource) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/frontend/settings":
+			_ = json.NewEncoder(w).Encode(map[string]any{"datasources": map[string]any{}})
+		case uidDS != nil && r.URL.Path == "/api/datasources/uid/"+uidDS.UID:
+			_ = json.NewEncoder(w).Encode(uidDS)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Data source not found"})
+		}
+	}))
+}
+
+func TestGetDatasource_NameFallsBackToUID(t *testing.T) {
+	server := newNameMissServer(t, &models.DataSource{ID: 1, UID: "grafanacloud-prom", Name: "Prometheus", Type: "prometheus"})
+	defer server.Close()
+
+	result, err := getDatasource(mockDatasourcesCtx(server), GetDatasourceParams{Name: "grafanacloud-prom"})
+	require.NoError(t, err)
+	assert.Equal(t, "Prometheus", result.Name)
+}
+
+func TestGetDatasource_NameAndUIDMissReportsName(t *testing.T) {
+	server := newNameMissServer(t, nil)
+	defer server.Close()
+
+	result, err := getDatasource(mockDatasourcesCtx(server), GetDatasourceParams{Name: "missing"})
+	require.ErrorIs(t, err, datasource.ErrNotFound)
+	assert.Nil(t, result)
+	assert.Contains(t, err.Error(), "datasource with name 'missing' not found")
+}
+
 func TestGetDatasource_UIDTakesPriority(t *testing.T) {
 	mockDS := &models.DataSource{
 		ID:   1,
@@ -316,7 +355,7 @@ func TestCreateDatasource_NoSchemaGuidancePhase(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Content, 1)
 
-	text, ok := result.Content[0].(mcp.TextContent)
+	text, ok := result.Content[0].(*mcp.TextContent)
 	require.True(t, ok)
 
 	var guidance map[string]any
@@ -345,7 +384,7 @@ func TestCreateDatasource_SchemaGuidancePhase(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Content, 1)
 
-	text, ok := result.Content[0].(mcp.TextContent)
+	text, ok := result.Content[0].(*mcp.TextContent)
 	require.True(t, ok)
 
 	var guidance map[string]any
@@ -373,7 +412,7 @@ func TestCreateDatasource_EmptyFieldsMapStaysInGuidancePhase(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Content, 1)
 
-	text, ok := result.Content[0].(mcp.TextContent)
+	text, ok := result.Content[0].(*mcp.TextContent)
 	require.True(t, ok)
 
 	var guidance map[string]any
@@ -437,7 +476,7 @@ func TestCreateDatasource_SchemaReviewedWithoutNameReturnsGuidance(t *testing.T)
 	require.NoError(t, err)
 	require.Len(t, result.Content, 1)
 
-	text, ok := result.Content[0].(mcp.TextContent)
+	text, ok := result.Content[0].(*mcp.TextContent)
 	require.True(t, ok)
 
 	var guidance map[string]any
@@ -532,7 +571,7 @@ func TestCreateDatasource_Success(t *testing.T) {
 	assert.False(t, toolResult.IsError)
 	require.Len(t, toolResult.Content, 2)
 
-	text, ok := toolResult.Content[0].(mcp.TextContent)
+	text, ok := toolResult.Content[0].(*mcp.TextContent)
 	require.True(t, ok)
 
 	var got CreateDatasourceResult
@@ -548,9 +587,8 @@ func TestCreateDatasource_Success(t *testing.T) {
 	configPageURL := "https://grafana.example.com/connections/datasources/edit/" + uid
 	assert.Contains(t, got.NextSteps, configPageURL)
 
-	link, ok := toolResult.Content[1].(mcp.ResourceLink)
+	link, ok := toolResult.Content[1].(*mcp.ResourceLink)
 	require.True(t, ok)
-	assert.Equal(t, "resource_link", link.Type)
 	assert.Equal(t, configPageURL, link.URI)
 	assert.Equal(t, name, link.Name)
 }
@@ -593,7 +631,7 @@ func parseUpdateResult(t *testing.T, res *mcp.CallToolResult) UpdateDatasourceRe
 	t.Helper()
 	require.NotNil(t, res)
 	require.Len(t, res.Content, 1)
-	text, ok := res.Content[0].(mcp.TextContent)
+	text, ok := res.Content[0].(*mcp.TextContent)
 	require.True(t, ok)
 	var r UpdateDatasourceResult
 	require.NoError(t, json.Unmarshal([]byte(text.Text), &r))
@@ -641,7 +679,7 @@ func TestUpdateDatasource_SchemaGuidancePhase(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Content, 1)
 
-	text, ok := result.Content[0].(mcp.TextContent)
+	text, ok := result.Content[0].(*mcp.TextContent)
 	require.True(t, ok)
 
 	var guidance map[string]any
@@ -670,7 +708,7 @@ func TestUpdateDatasource_NoSchemaGuidancePhase(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Content, 1)
 
-	text, ok := result.Content[0].(mcp.TextContent)
+	text, ok := result.Content[0].(*mcp.TextContent)
 	require.True(t, ok)
 
 	var guidance map[string]any
@@ -1127,7 +1165,7 @@ func TestCheckDatasourcesHealth_BackendPluginUnknownStatusCountsAsUnhealthy(t *t
 }
 
 func TestCheckDatasourcesHealth_FrontendSettingsUnavailableFallsBackToNormalCheck(t *testing.T) {
-	// No frontend/settings handler at all: fetchFrontendSettingsDatasources
+	// No frontend/settings handler at all: the frontend-settings lookup
 	// fails, and the bulk check must fall back to today's behavior (call the
 	// health endpoint for every datasource) rather than erroring out.
 	list := mockDatasourceList([]string{"ds-1"}, "prometheus")

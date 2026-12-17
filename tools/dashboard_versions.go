@@ -10,11 +10,9 @@ import (
 
 	"github.com/go-openapi/runtime"
 	"github.com/go-openapi/strfmt"
-	"github.com/mark3labs/mcp-go/mcp"
-
 	"github.com/grafana/grafana-openapi-client-go/client/dashboards"
 	"github.com/grafana/grafana-openapi-client-go/models"
-	mcpgrafana "github.com/grafana/mcp-grafana"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
 )
 
 // DashboardVersionSummary is a compact representation of a dashboard version
@@ -30,7 +28,7 @@ type DashboardVersionSummary struct {
 type ListDashboardVersionsParams struct {
 	UID   string `json:"uid" jsonschema:"required,description=The UID of the dashboard"`
 	Limit int    `json:"limit,omitempty" jsonschema:"minimum=1,description=Maximum number of versions to return"`
-	Start int    `json:"start,omitempty" jsonschema:"minimum=1,description=Version to start from. Only versions at or below this number are returned"`
+	Start int    `json:"start,omitempty" jsonschema:"minimum=1,description=Number of newest versions to skip. This is an offset and not a version number"`
 }
 
 func listDashboardVersions(ctx context.Context, args ListDashboardVersionsParams) ([]DashboardVersionSummary, error) {
@@ -78,13 +76,15 @@ func listDashboardVersions(ctx context.Context, args ListDashboardVersionsParams
 
 var ListDashboardVersions = mcpgrafana.MustTool(
 	"list_dashboard_versions",
-	"List saved versions of a Grafana dashboard. Returns compact metadata: version number, author, timestamp, and save message. Use get_dashboard_by_uid with version to fetch a snapshot.",
+	"List saved versions of a Grafana dashboard. Returns compact metadata: version number, author, timestamp, and save message. A version number can be passed to the dashboard fetch to load that snapshot.",
 	listDashboardVersions,
-	mcp.WithTitleAnnotation("List dashboard versions"),
-	mcp.WithIdempotentHintAnnotation(true),
-	mcp.WithReadOnlyHintAnnotation(true),
-	mcp.WithDestructiveHintAnnotation(false),
-	mcp.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.WithTitleAnnotation("List dashboard versions"),
+	mcpgrafana.WithIdempotentHintAnnotation(true),
+	mcpgrafana.WithReadOnlyHintAnnotation(true),
+	mcpgrafana.WithDestructiveHintAnnotation(false),
+	mcpgrafana.WithOpenWorldHintAnnotation(false),
+	// Grafana's legacy versions API requires dashboards:write, even to read.
+	mcpgrafana.RequiresPermissions("dashboards:read", "dashboards:write"),
 )
 
 // fetchDashboardVersion uses Grafana's legacy versions API because dashboard

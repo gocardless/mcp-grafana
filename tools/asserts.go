@@ -7,9 +7,7 @@ import (
 	"fmt"
 	"net/http"
 
-	mcpgrafana "github.com/grafana/mcp-grafana"
-	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/mark3labs/mcp-go/server"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
 )
 
 func newAssertsClient(ctx context.Context) (*Client, error) {
@@ -94,6 +92,15 @@ func (c *Client) fetchAssertsData(ctx context.Context, urlPath string, method st
 }
 
 func getAssertions(ctx context.Context, args GetAssertionsParams) (string, error) {
+	// An empty time parses to the zero time, which would be sent as a
+	// negative epoch (year 1) instead of failing.
+	if args.StartTime == "" {
+		return "", fmt.Errorf("startTime is required")
+	}
+	if args.EndTime == "" {
+		return "", fmt.Errorf("endTime is required")
+	}
+
 	startTime, err := parseStartTime(args.StartTime)
 	if err != nil {
 		return "", fmt.Errorf("parsing start time: %w", err)
@@ -145,13 +152,10 @@ var GetAssertions = mcpgrafana.MustTool(
 	"get_assertions",
 	"Get assertion summary for a given entity with its type, name, env, site, namespace, and a time range",
 	getAssertions,
-	mcp.WithTitleAnnotation("Get assertions summary"),
-	mcp.WithIdempotentHintAnnotation(true),
-	mcp.WithReadOnlyHintAnnotation(true),
-	mcp.WithDestructiveHintAnnotation(false),
-	mcp.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.WithTitleAnnotation("Get assertions summary"),
+	mcpgrafana.WithIdempotentHintAnnotation(true),
+	mcpgrafana.WithReadOnlyHintAnnotation(true),
+	mcpgrafana.WithDestructiveHintAnnotation(false),
+	mcpgrafana.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.RequiresPermissions("plugins.app:access"),
 )
-
-func AddAssertsTools(mcp *server.MCPServer) {
-	GetAssertions.Register(mcp)
-}

@@ -25,7 +25,7 @@ Fixes #
 | --- | --- | --- |
 | `` | new / changed | default-on / opt-in category |
 
-**Token cost:** <!-- From the Token Analysis check's run summary, or `make token-check` locally. Please paste the change if this adds a default-on tool — it's the most useful number for reviewing the proposal. -->
+**Token cost:** <!-- From the Token Analysis check's run summary, or `mise run token-check` locally. Please paste the change if this adds a default-on tool — it's the most useful number for reviewing the proposal. -->
 
 **Why not extend an existing tool?** <!-- Only needed for new tools. -->
 
@@ -37,11 +37,31 @@ Fixes #
 What did you actually run this against? A real Grafana instance, the docker-compose
 test stack, unit tests only? Reviewers here often test against a live instance,
 so anything that helps them reproduce your setup is genuinely useful.
+
+Changing `ui/mcp-apps` source? Approval needs browser evidence of the changed behavior.
+Name the Playwright tests that cover it, or the view and the behavior to try.
+Add a screenshot of the change.
+See "Reviewing MCP App changes" in contribute/testing.md.
 -->
+
+## Changelog entry
+
+<!--
+Required for a `feat`, `fix` or `perf` PR. Leave the block empty for other types.
+Between the two marker lines, write what the user gains, with the same type as the PR title. For example:
+
+feat(dashboard): save charts to new or existing dashboards (#1234)
+
+See "Changelog entries" in CONTRIBUTING.md. Do not write the marker words anywhere else in this description.
+-->
+
+BEGIN_COMMIT_OVERRIDE
+
+END_COMMIT_OVERRIDE
 
 ## Checklist
 
-- [ ] `make lint` and `make test-unit` pass locally
+- [ ] `mise run lint` and `mise run test-unit` pass locally
 - [ ] Commits are signed (required to merge — see CONTRIBUTING.md)
 - [ ] CLA signed (required to merge)
 - [ ] README tool table updated, with RBAC permissions and scopes, if this adds a tool

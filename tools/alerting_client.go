@@ -18,11 +18,10 @@ import (
 	"gopkg.in/yaml.v3"
 
 	grafanaModels "github.com/grafana/grafana-openapi-client-go/models"
-	mcpgrafana "github.com/grafana/mcp-grafana"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
 )
 
 const (
-	defaultTimeout    = 30 * time.Second
 	rulesEndpointPath = "/api/prometheus/grafana/api/v1/rules"
 )
 
@@ -53,7 +52,7 @@ func newAlertingClientFromContext(ctx context.Context) (*alertingClient, error) 
 		baseURL: parsedBaseURL,
 		httpClient: &http.Client{
 			Transport: transport,
-			Timeout:   defaultTimeout,
+			Timeout:   cfg.TimeoutOr(mcpgrafana.DefaultGrafanaClientTimeout),
 		},
 	}, nil
 }
@@ -80,6 +79,15 @@ func (c *alertingClient) makeRequest(ctx context.Context, path string, params ur
 	if resp.StatusCode != http.StatusOK {
 		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		_ = resp.Body.Close() //nolint:errcheck
+		if resp.StatusCode == http.StatusBadRequest && path != rulesEndpointPath &&
+			strings.HasPrefix(path, "/api/prometheus/") && strings.HasSuffix(path, "/api/v1/rules") {
+			var apiError struct {
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(bodyBytes, &apiError) == nil && apiError.Message == "Authentication to data source failed" {
+				return nil, fmt.Errorf("grafana API returned status code %d: %s; Grafana could not authenticate to the datasource; check the datasource's credentials and ruler configuration in Grafana", resp.StatusCode, string(bodyBytes))
+			}
+		}
 		return nil, fmt.Errorf("grafana API returned status code %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
@@ -114,6 +122,8 @@ type GetRulesOpts struct {
 	// in the shape Grafana expects (e.g. {"name":"severity","value":"critical","isRegex":false,"isEqual":true}).
 	// Multiple matchers are AND-ed together.
 	Matchers []*labels.Matcher
+	// GroupNextToken resumes a paged listing at the group after this token.
+	GroupNextToken string
 }
 
 // ruleMatcherJSON is the JSON shape Grafana's Prometheus rules API expects for
@@ -176,6 +186,9 @@ func (o *GetRulesOpts) queryValues() url.Values {
 	}
 	if o.IncludeInternalLabels {
 		params.Set("includeInternalLabels", "true")
+	}
+	if o.GroupNextToken != "" {
+		params.Set("group_next_token", o.GroupNextToken)
 	}
 	for _, m := range o.Matchers {
 		if m == nil {
@@ -258,14 +271,40 @@ type alert struct {
 	Value       string        `json:"value"`
 }
 
-// GetDatasourceRules queries a datasource's Prometheus ruler API
-func (c *alertingClient) GetDatasourceRules(ctx context.Context, datasourceUID string, opts *GetRulesOpts) (*v1.RulesResult, error) {
+const datasourceRulesGroupLimit = 20
+
+type datasourceRulesPage struct {
+	v1.RulesResult
+	NextToken string `json:"groupNextToken,omitempty"`
+}
+
+// GetDatasourceRules queries one page of a datasource's Prometheus rules API.
+func (c *alertingClient) GetDatasourceRules(ctx context.Context, datasourceUID string, opts *GetRulesOpts, nextToken string) (*datasourceRulesPage, error) {
 	// use the Grafana unified endpoint - maybe we need to use the datasource proxy endpoint in the future as this
 	// is an api for internal use
 	path := fmt.Sprintf("/api/prometheus/%s/api/v1/rules", datasourceUID)
-	var params url.Values
+	params := url.Values{
+		"group_limit":    {strconv.Itoa(datasourceRulesGroupLimit)},
+		"exclude_alerts": {"true"}, // Rule summaries do not use alert instances.
+	}
+	if nextToken != "" {
+		params.Set("group_next_token", nextToken)
+	}
 	if opts != nil {
-		params = opts.queryValues()
+		// Datasource APIs use Prometheus parameters, not the Grafana-managed
+		// rules parameters in queryValues. RuleName is a substring search, so
+		// it cannot be forwarded as the exact-match rule_name[] filter.
+		if opts.RuleGroup != "" {
+			params.Set("rule_group[]", opts.RuleGroup)
+			// Loki and older Mimir versions use the unbracketed spelling.
+			params.Set("rule_group", opts.RuleGroup)
+		}
+		switch opts.RuleType {
+		case "alerting":
+			params.Set("type", "alert")
+		case "recording":
+			params.Set("type", "record")
+		}
 	}
 	resp, err := c.makeRequest(ctx, path, params)
 	if err != nil {
@@ -276,11 +315,16 @@ func (c *alertingClient) GetDatasourceRules(ctx context.Context, datasourceUID s
 	}()
 
 	var response struct {
-		Status string         `json:"status"`
-		Data   v1.RulesResult `json:"data"`
+		Status string              `json:"status"`
+		Data   datasourceRulesPage `json:"data"`
 	}
-	decoder := json.NewDecoder(resp.Body)
-	if err := decoder.Decode(&response); err != nil {
+	// A single group can be large, and older backends can ignore pagination.
+	// Bound the decompressed body before the JSON decoder allocates for it.
+	body, err := readResponseBody(resp.Body, defaultResponseLimitBytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read datasource rules response: %w", err)
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, fmt.Errorf("failed to decode datasource rules response: %w", err)
 	}
 
@@ -290,6 +334,10 @@ func (c *alertingClient) GetDatasourceRules(ctx context.Context, datasourceUID s
 
 	return &response.Data, nil
 }
+
+// Grafana treats a missing Alertmanager jsonData.implementation as cortex
+// (defaultImplementation in pkg/services/ngalert/api/lotex_am.go).
+const defaultAlertmanagerImplementation = "cortex"
 
 // GetAlertmanagerConfig queries an Alertmanager datasource for its configuration
 // The implementation type determines the API path:
@@ -303,12 +351,9 @@ func (c *alertingClient) GetAlertmanagerConfig(ctx context.Context, datasourceUI
 	case "prometheus":
 		apiPath = "/api/v2/status"
 		isPrometheusV2 = true
-	case "mimir", "cortex":
-		apiPath = "/api/v1/alerts"
 	default:
-		// default to prometheus
-		apiPath = "/api/v2/status"
-		isPrometheusV2 = true
+		// mimir, cortex, and unset (defaultAlertmanagerImplementation)
+		apiPath = "/api/v1/alerts"
 	}
 
 	path := fmt.Sprintf("/api/datasources/proxy/uid/%s%s", datasourceUID, apiPath)
@@ -363,7 +408,13 @@ func (c *alertingClient) GetAlertmanagerConfig(ctx context.Context, datasourceUI
 // GetRuleVersions fetches the version history for a Grafana-managed alert rule.
 // The endpoint may not exist on older Grafana versions; callers should handle errors.
 func (c *alertingClient) GetRuleVersions(ctx context.Context, ruleUID string) ([]grafanaModels.GettableExtendedRuleNode, error) {
-	path := fmt.Sprintf("/api/ruler/grafana/api/v1/rule/%s/versions", ruleUID)
+	// PathEscape keeps "/", "?" and "#" in the UID inside its path segment, but
+	// leaves "." and ".." alone, and JoinPath would then resolve them against
+	// the rest of the path.
+	if ruleUID == "" || ruleUID == "." || ruleUID == ".." {
+		return nil, fmt.Errorf("invalid rule UID %q", ruleUID)
+	}
+	path := fmt.Sprintf("/api/ruler/grafana/api/v1/rule/%s/versions", url.PathEscape(ruleUID))
 	resp, err := c.makeRequest(ctx, path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get rule versions: %w", err)

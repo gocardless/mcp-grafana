@@ -24,9 +24,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	mcpgrafana "github.com/grafana/mcp-grafana"
-	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/mark3labs/mcp-go/server"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
 )
 
 const (
@@ -178,20 +176,13 @@ var AskAssistant = mcpgrafana.MustTool(
 	"ask_assistant",
 	askAssistantDescription,
 	askAssistant,
-	mcp.WithTitleAnnotation("Ask Grafana Assistant"),
-	mcp.WithIdempotentHintAnnotation(false),
-	mcp.WithReadOnlyHintAnnotation(false),
-	mcp.WithDestructiveHintAnnotation(true),
-	mcp.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.WithTitleAnnotation("Ask Grafana Assistant"),
+	mcpgrafana.WithIdempotentHintAnnotation(false),
+	mcpgrafana.WithReadOnlyHintAnnotation(false),
+	mcpgrafana.WithDestructiveHintAnnotation(true),
+	mcpgrafana.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.RequiresPermissions("plugins.app:access", "grafana-assistant-app.chats:access"),
 )
-
-// AddAssistantTools registers the assistant tools with the MCP server. The
-// assistant may perform write operations, so it is gated behind enableWriteTools.
-func AddAssistantTools(mcp *server.MCPServer, enableWriteTools bool) {
-	if enableWriteTools {
-		AskAssistant.Register(mcp)
-	}
-}
 
 // assistantClient issues authenticated requests to the assistant A2A endpoint.
 type assistantClient struct {
@@ -491,6 +482,8 @@ func drainAssistantStream(ctx context.Context, body io.ReadCloser) (*AskAssistan
 	result := &AskAssistantResult{}
 	var streamErr error
 	var sawTerminal bool
+	progress := mcpgrafana.ProgressFromContext(ctx)
+	frames := 0
 
 	// No in-loop context check: context cancellation already unblocks Scan via
 	// the request context, and checking here would discard a terminal frame
@@ -516,6 +509,8 @@ func drainAssistantStream(ctx context.Context, body io.ReadCloser) (*AskAssistan
 			sawTerminal = true
 			break
 		}
+		frames++
+		progress.Report(ctx, fmt.Sprintf("Grafana Assistant is working (update %d)", frames))
 	}
 
 	// A terminal state (success or a task-level error) is authoritative even if

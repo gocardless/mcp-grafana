@@ -5,7 +5,6 @@ package tools
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	mcpgrafana "github.com/grafana/mcp-grafana"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
 )
 
 func intPtr(i int) *int {
@@ -172,11 +171,82 @@ func TestBuildRenderURL(t *testing.T) {
 			},
 			contains: []string{
 				"http://localhost:3000/render/d/abc123",
-				"width=1000",
-				"height=500",
+				"width=1200",
+				"height=900",
 				"scale=1",
 				"kiosk=true",
 			},
+		},
+		{
+			name:    "Explore render uses explore path with pane state",
+			baseURL: "http://localhost:3000",
+			args: GetPanelImageParams{
+				Explore: &RenderExplore{
+					DatasourceUID: "prom-uid",
+					Queries:       []map[string]interface{}{{"refId": "A", "expr": "up"}},
+				},
+				TimeRange: &RenderTimeRange{From: "now-1h", To: "now"},
+				Variables: map[string]StringOrSlice{"var-x": {"ignored"}},
+			},
+			contains: []string{
+				"http://localhost:3000/render/explore?",
+				"schemaVersion=1",
+				"panes=",
+				"prom-uid",
+				"kiosk=true",
+				"forcePollingMode=true",
+				"height=1000",
+			},
+			notContains: []string{
+				"/render/d",
+				"var-x",
+				"from=now-1h",
+			},
+		},
+		{
+			name:    "Explore render passes custom dimensions",
+			baseURL: "http://localhost:3000",
+			args: GetPanelImageParams{
+				Explore: &RenderExplore{DatasourceUID: "prom-uid"},
+				Width:   intPtr(400),
+				Height:  intPtr(200),
+				Scale:   intPtr(2),
+			},
+			contains: []string{
+				"http://localhost:3000/render/explore?",
+				"width=400",
+				"height=200",
+				"scale=2",
+			},
+			notContains: []string{
+				"height=1000",
+			},
+		},
+		{
+			name:    "Explore requires datasourceUid",
+			baseURL: "http://localhost:3000",
+			args: GetPanelImageParams{
+				Explore: &RenderExplore{},
+			},
+			expectError: true,
+		},
+		{
+			name:    "Explore rejects panelId",
+			baseURL: "http://localhost:3000",
+			args: GetPanelImageParams{
+				Explore: &RenderExplore{DatasourceUID: "prom-uid"},
+				PanelID: intPtr(1),
+			},
+			expectError: true,
+		},
+		{
+			name:    "Explore and dashboardUid are mutually exclusive",
+			baseURL: "http://localhost:3000",
+			args: GetPanelImageParams{
+				DashboardUID: "abc123",
+				Explore:      &RenderExplore{DatasourceUID: "prom-uid"},
+			},
+			expectError: true,
 		},
 		{
 			name:    "Panel render with custom dimensions uses d-solo path",
@@ -211,6 +281,63 @@ func TestBuildRenderURL(t *testing.T) {
 			contains: []string{
 				"from=now-1h",
 				"to=now",
+			},
+		},
+		{
+			name:    "RFC3339 time range is sent as epoch millis",
+			baseURL: "http://localhost:3000",
+			args: GetPanelImageParams{
+				DashboardUID: "abc123",
+				PanelID:      intPtr(1),
+				TimeRange: &RenderTimeRange{
+					From: "2024-01-01T00:00:00Z",
+					To:   "2024-01-01T12:00:00Z",
+				},
+			},
+			contains: []string{
+				"from=1704067200000",
+				"to=1704110400000",
+			},
+			notContains: []string{"2024-01-01T"},
+		},
+		{
+			name:    "Date-only to resolves to end of day",
+			baseURL: "http://localhost:3000",
+			args: GetPanelImageParams{
+				DashboardUID: "abc123",
+				TimeRange:    &RenderTimeRange{From: "2024-01-01", To: "2024-01-01"},
+			},
+			contains: []string{
+				"from=1704067200000",
+				"to=1704153599999",
+			},
+		},
+		{
+			name:    "Relative and epoch times pass through",
+			baseURL: "http://localhost:3000",
+			args: GetPanelImageParams{
+				DashboardUID: "abc123",
+				TimeRange:    &RenderTimeRange{From: "now-6h", To: "1704110400000"},
+			},
+			contains: []string{
+				"from=now-6h",
+				"to=1704110400000",
+			},
+		},
+		{
+			name:    "Provisioning preview converts RFC3339 time range",
+			baseURL: "http://localhost:3000",
+			args: GetPanelImageParams{
+				ProvisioningPreview: &ProvisioningPreview{Repo: "repo", Path: "dash.json"},
+				TimeRange: &RenderTimeRange{
+					From: "2024-01-01T00:00:00Z",
+					To:   "2024-01-01T12:00:00Z",
+				},
+			},
+			contains: []string{
+				"/render/dashboard/provisioning/repo/preview/dash.json",
+				"from=1704067200000",
+				"to=1704110400000",
 			},
 		},
 		{
@@ -521,10 +648,128 @@ func TestBuildRenderURL(t *testing.T) {
 	}
 }
 
+func TestBuildRenderURLEscapesDashboardUID(t *testing.T) {
+	for _, panelID := range []*int{nil, intPtr(2)} {
+		got, err := buildRenderURL("http://localhost:3000", 0, GetPanelImageParams{DashboardUID: "a/b?x=1#c", PanelID: panelID})
+		require.NoError(t, err)
+		u, err := url.Parse(got)
+		require.NoError(t, err)
+		route := "/render/d/"
+		if panelID != nil {
+			route = "/render/d-solo/"
+		}
+		require.Equal(t, route+"a%2Fb%3Fx=1%23c", u.EscapedPath())
+		require.Empty(t, u.Query().Get("x"))
+		require.Equal(t, "true", u.Query().Get("kiosk"))
+	}
+
+	for _, uid := range []string{".", ".."} {
+		_, err := buildRenderURL("http://localhost:3000", 0, GetPanelImageParams{DashboardUID: uid})
+		require.Error(t, err)
+	}
+}
+
+func TestBuildRenderURLDimensions(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		args                 GetPanelImageParams
+		width, height, scale string
+	}{
+		{"panel defaults", GetPanelImageParams{DashboardUID: "abc", PanelID: intPtr(1)}, "1000", "750", "1"},
+		{"dashboard defaults", GetPanelImageParams{DashboardUID: "abc"}, "1200", "900", "1"},
+		{"preview panel", GetPanelImageParams{ProvisioningPreview: &ProvisioningPreview{Repo: "repo", Path: "d.json"}, PanelID: intPtr(1)}, "1000", "750", "1"},
+		{"preview dashboard", GetPanelImageParams{ProvisioningPreview: &ProvisioningPreview{Repo: "repo", Path: "d.json"}}, "1200", "900", "1"},
+		{"explore", GetPanelImageParams{Explore: &RenderExplore{DatasourceUID: "prom"}}, "1000", "1000", "1"},
+		{"width only", GetPanelImageParams{DashboardUID: "abc", PanelID: intPtr(1), Width: intPtr(800)}, "800", "750", "1"},
+		{"height only", GetPanelImageParams{DashboardUID: "abc", Height: intPtr(600)}, "1200", "600", "1"},
+		{"scale only", GetPanelImageParams{DashboardUID: "abc", Scale: intPtr(2)}, "1200", "900", "2"},
+		{"scale caps default width", GetPanelImageParams{DashboardUID: "abc", Scale: intPtr(3)}, "1000", "900", "3"},
+		{"all overrides", GetPanelImageParams{DashboardUID: "abc", Width: intPtr(1400), Height: intPtr(600), Scale: intPtr(2)}, "1400", "600", "2"},
+		{"full page", GetPanelImageParams{DashboardUID: "abc", Height: intPtr(-1), Scale: intPtr(3)}, "1000", "-1", "3"},
+		{"large dimensions", GetPanelImageParams{DashboardUID: "abc", Width: intPtr(100000), Height: intPtr(100000)}, "3000", "3000", "1"},
+		{"large scaled dimensions", GetPanelImageParams{DashboardUID: "abc", Width: intPtr(3000), Height: intPtr(3000), Scale: intPtr(2)}, "1500", "1500", "2"},
+		{"scale below minimum", GetPanelImageParams{DashboardUID: "abc", Scale: intPtr(0)}, "1200", "900", "1"},
+		{"negative scale", GetPanelImageParams{DashboardUID: "abc", Scale: intPtr(-5)}, "1200", "900", "1"},
+		{"scale above maximum", GetPanelImageParams{DashboardUID: "abc", Scale: intPtr(5)}, "1000", "900", "3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := buildRenderURL("http://localhost:3000", 0, tc.args)
+			require.NoError(t, err)
+			parsed, err := url.Parse(u)
+			require.NoError(t, err)
+			assert.Equal(t, tc.width, parsed.Query().Get("width"))
+			assert.Equal(t, tc.height, parsed.Query().Get("height"))
+			assert.Equal(t, tc.scale, parsed.Query().Get("scale"))
+		})
+	}
+	for _, args := range []GetPanelImageParams{
+		{DashboardUID: "abc", Width: intPtr(0)},
+		{DashboardUID: "abc", Width: intPtr(-1)},
+		{DashboardUID: "abc", Height: intPtr(0)},
+		{DashboardUID: "abc", Height: intPtr(-2)},
+	} {
+		_, err := buildRenderURL("http://localhost:3000", 0, args)
+		require.Error(t, err)
+	}
+}
+
+func TestGetPanelImageResponseLimit(t *testing.T) {
+	for _, size := range []int{int(defaultResponseLimitBytes) - 1, int(defaultResponseLimitBytes), int(defaultResponseLimitBytes) + 1} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data := make([]byte, size)
+				copy(data, testPNGData)
+				_, _ = w.Write(data)
+			}))
+			defer server.Close()
+			ctx := mcpgrafana.WithGrafanaConfig(t.Context(), mcpgrafana.GrafanaConfig{URL: server.URL})
+			result, err := getPanelImage(ctx, GetPanelImageParams{DashboardUID: "abc"})
+			if size > int(defaultResponseLimitBytes) {
+				require.ErrorContains(t, err, "exceeds maximum size")
+				require.ErrorIs(t, err, errResponseBodyTooLarge)
+				require.ErrorContains(t, err, "try a smaller width, height or scale")
+				require.NotContains(t, err.Error(), "narrowing your query")
+				require.Nil(t, result)
+			} else {
+				require.NoError(t, err)
+				require.Len(t, result.Content[0].(*mcp.ImageContent).Data, size)
+			}
+		})
+	}
+}
+
 // The deeplink carries no org, so it is only emitted when it would open in the
 // org the image was rendered from. `?orgId=N` would persist an org switch onto
 // the viewer's user record via Grafana's OrgRedirect middleware, so a link that
 // cannot be shown to resolve correctly is dropped instead.
+func TestRenderLimits(t *testing.T) {
+	t.Run("timeout", func(t *testing.T) {
+		assert.Equal(t, 60*time.Second, renderTimeout(GetPanelImageParams{}))
+		assert.Equal(t, 60*time.Second, renderTimeout(GetPanelImageParams{Timeout: intPtr(0)}))
+		assert.Equal(t, 30*time.Second, renderTimeout(GetPanelImageParams{Timeout: intPtr(30)}))
+		assert.Equal(t, 120*time.Second, renderTimeout(GetPanelImageParams{Timeout: intPtr(1 << 62)}))
+	})
+
+	t.Run("dimensions", func(t *testing.T) {
+		u, err := buildRenderURL("http://localhost:3000", 0, GetPanelImageParams{
+			DashboardUID: "abc123",
+			Width:        intPtr(100000),
+			Height:       intPtr(100000),
+		})
+		require.NoError(t, err)
+		assert.Contains(t, u, "width=3000")
+		assert.Contains(t, u, "height=3000")
+
+		// height=-1 (full page) is passed through unchanged.
+		u, err = buildRenderURL("http://localhost:3000", 0, GetPanelImageParams{
+			DashboardUID: "abc123",
+			Height:       intPtr(-1),
+		})
+		require.NoError(t, err)
+		assert.Contains(t, u, "height=-1")
+	})
+}
+
 func TestDeeplinkResolvesInRenderOrg(t *testing.T) {
 	// userOrg serves /api/user reporting the identity's stored org. That value is
 	// deliberately not request-scoped in Grafana, so it is what a browser session
@@ -587,25 +832,26 @@ func TestBuildDashboardDeeplinkOmitsOrg(t *testing.T) {
 	assert.NotContains(t, got, "targetOrgId")
 }
 
-func TestGetPanelImage(t *testing.T) {
-	// Create a test PNG image (1x1 pixel)
-	testPNGData := []byte{
-		0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
-		0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR chunk
-		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
-		0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
-		0x54, 0x08, 0xD7, 0x63, 0xF8, 0xFF, 0xFF, 0x3F,
-		0x00, 0x05, 0xFE, 0x02, 0xFE, 0xDC, 0xCC, 0x59,
-		0xE7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
-		0x44, 0xAE, 0x42, 0x60, 0x82, // IEND chunk
-	}
+// A 1x1 PNG returned by the test renderer.
+var testPNGData = []byte{
+	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+	0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR chunk
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+	0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+	0x54, 0x08, 0xD7, 0x63, 0xF8, 0xFF, 0xFF, 0x3F,
+	0x00, 0x05, 0xFE, 0x02, 0xFE, 0xDC, 0xCC, 0x59,
+	0xE7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+	0x44, 0xAE, 0x42, 0x60, 0x82, // IEND chunk
+}
 
+func TestGetPanelImage(t *testing.T) {
 	t.Run("Successful image render", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.Contains(t, r.URL.Path, "/render/d/test-dash")
-			assert.Equal(t, "1000", r.URL.Query().Get("width"))
-			assert.Equal(t, "500", r.URL.Query().Get("height"))
+			assert.Equal(t, "1200", r.URL.Query().Get("width"))
+			assert.Equal(t, "900", r.URL.Query().Get("height"))
+			assert.Equal(t, "1", r.URL.Query().Get("scale"))
 
 			w.Header().Set("Content-Type", "image/png")
 			w.WriteHeader(http.StatusOK)
@@ -628,18 +874,18 @@ func TestGetPanelImage(t *testing.T) {
 		require.Len(t, result.Content, 2)
 
 		// Check image content
-		imageContent, ok := result.Content[0].(mcp.ImageContent)
+		imageContent, ok := result.Content[0].(*mcp.ImageContent)
 		require.True(t, ok, "first content item should be ImageContent")
 		assert.Equal(t, "image/png", imageContent.MIMEType)
-		decoded, err := base64.StdEncoding.DecodeString(imageContent.Data)
-		require.NoError(t, err)
+		decoded := imageContent.Data
 		assert.Equal(t, testPNGData, decoded)
 
 		// Check deeplink content
-		textContent, ok := result.Content[1].(mcp.TextContent)
+		textContent, ok := result.Content[1].(*mcp.TextContent)
 		require.True(t, ok, "second content item should be TextContent")
 		assert.Equal(t, server.URL+"/d/test-dash", textContent.Text)
 		assertDeeplinkMeta(t, textContent)
+		assert.Equal(t, map[string]any{"deeplink": server.URL + "/d/test-dash"}, result.StructuredContent)
 	})
 
 	t.Run("Panel image with specific panel ID uses d-solo path and panelId param", func(t *testing.T) {
@@ -669,7 +915,7 @@ func TestGetPanelImage(t *testing.T) {
 		require.NotNil(t, result)
 		require.Len(t, result.Content, 2)
 
-		textContent, ok := result.Content[1].(mcp.TextContent)
+		textContent, ok := result.Content[1].(*mcp.TextContent)
 		require.True(t, ok)
 		assert.Equal(t, server.URL+"/d/test-dash?viewPanel=5", textContent.Text)
 		assertDeeplinkMeta(t, textContent)
@@ -696,7 +942,7 @@ func TestGetPanelImage(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, result.Content, 2)
 
-			text, ok := result.Content[1].(mcp.TextContent)
+			text, ok := result.Content[1].(*mcp.TextContent)
 			require.True(t, ok)
 			assert.Equal(t,
 				server.URL+"/dashboard/provisioning/my-repo/preview/folder/dashboard.json",
@@ -718,7 +964,7 @@ func TestGetPanelImage(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, result.Content, 2)
 
-			text, ok := result.Content[1].(mcp.TextContent)
+			text, ok := result.Content[1].(*mcp.TextContent)
 			require.True(t, ok)
 			parsed, err := url.Parse(text.Text)
 			require.NoError(t, err)
@@ -752,7 +998,7 @@ func TestGetPanelImage(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, result.Content, 2)
 
-		text, ok := result.Content[1].(mcp.TextContent)
+		text, ok := result.Content[1].(*mcp.TextContent)
 		require.True(t, ok)
 		assert.Equal(t, publicURL+"/d/test-dash", text.Text)
 		assertDeeplinkMeta(t, text)
@@ -779,7 +1025,7 @@ func TestGetPanelImage(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, result.Content, 2)
 
-		text, ok := result.Content[1].(mcp.TextContent)
+		text, ok := result.Content[1].(*mcp.TextContent)
 		require.True(t, ok)
 		parsed, err := url.Parse(text.Text)
 		require.NoError(t, err)
@@ -816,7 +1062,7 @@ func TestGetPanelImage(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, result.Content, 2)
 
-		text, ok := result.Content[1].(mcp.TextContent)
+		text, ok := result.Content[1].(*mcp.TextContent)
 		require.True(t, ok)
 		parsed, err := url.Parse(text.Text)
 		require.NoError(t, err)
@@ -845,7 +1091,7 @@ func TestGetPanelImage(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, result.Content, 2)
 
-		text, ok := result.Content[1].(mcp.TextContent)
+		text, ok := result.Content[1].(*mcp.TextContent)
 		require.True(t, ok)
 		parsed, err := url.Parse(text.Text)
 		require.NoError(t, err)
@@ -878,6 +1124,42 @@ func TestGetPanelImage(t *testing.T) {
 		})
 
 		require.NoError(t, err)
+	})
+
+	t.Run("Rejects a login page after a redirect", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/login" {
+				http.Redirect(w, r, "/login", http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, "sign-in page fixture")
+		}))
+		defer server.Close()
+
+		ctx := mcpgrafana.WithGrafanaConfig(t.Context(), mcpgrafana.GrafanaConfig{URL: server.URL})
+		result, err := getPanelImage(ctx, GetPanelImageParams{DashboardUID: "test-dash"})
+		require.ErrorContains(t, err, "expected a PNG image")
+		assert.NotContains(t, err.Error(), "sign-in page fixture")
+		assert.Nil(t, result)
+	})
+
+	t.Run("Accepts a PNG from a gateway redirect", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "image/*", r.Header.Get("Accept"))
+			if r.URL.Path != "/image" {
+				http.Redirect(w, r, "/image", http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(testPNGData)
+		}))
+		defer server.Close()
+
+		ctx := mcpgrafana.WithGrafanaConfig(t.Context(), mcpgrafana.GrafanaConfig{URL: server.URL})
+		result, err := getPanelImage(ctx, GetPanelImageParams{DashboardUID: "test-dash"})
+		require.NoError(t, err)
+		assert.Equal(t, testPNGData, result.Content[0].(*mcp.ImageContent).Data)
 	})
 
 	t.Run("Image renderer not available returns helpful error", func(t *testing.T) {
@@ -991,11 +1273,31 @@ func TestGetPanelImage(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	for _, key := range []string{"region", "var-", "orgId"} {
+		t.Run("Rejects invalid variable "+key, func(t *testing.T) {
+			calls := 0
+			ctx := mcpgrafana.WithGrafanaConfig(t.Context(), mcpgrafana.GrafanaConfig{
+				URL: "http://grafana.test",
+				BaseTransport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					calls++
+					return nil, fmt.Errorf("unexpected HTTP request")
+				}),
+			})
+			_, err := getPanelImage(ctx, GetPanelImageParams{
+				DashboardUID: "test-dash",
+				Variables:    map[string]StringOrSlice{key: {"west"}},
+			})
+			assert.ErrorContains(t, err, "invalid dashboard variable")
+			assert.Zero(t, calls)
+		})
+	}
+
 	t.Run("With multi-value dashboard variables", func(t *testing.T) {
+		want := []string{"172.16.31.129", "172.16.32.99"}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Multi-value variables should appear as multiple query params
 			values := r.URL.Query()["var-instance"]
-			assert.ElementsMatch(t, []string{"172.16.31.129", "172.16.32.99"}, values)
+			assert.Equal(t, want, values)
 
 			w.Header().Set("Content-Type", "image/png")
 			w.WriteHeader(http.StatusOK)
@@ -1009,14 +1311,17 @@ func TestGetPanelImage(t *testing.T) {
 		}
 		ctx := mcpgrafana.WithGrafanaConfig(context.Background(), grafanaCfg)
 
-		_, err := getPanelImage(ctx, GetPanelImageParams{
+		result, err := getPanelImage(ctx, GetPanelImageParams{
 			DashboardUID: "test-dash",
-			Variables: map[string]StringOrSlice{
-				"var-instance": {"172.16.31.129", "172.16.32.99"},
-			},
+			Variables:    map[string]StringOrSlice{"var-instance": want},
 		})
-
 		require.NoError(t, err)
+		require.Len(t, result.Content, 2)
+		link, ok := result.Content[1].(*mcp.TextContent)
+		require.True(t, ok)
+		u, err := url.Parse(link.Text)
+		require.NoError(t, err)
+		assert.Equal(t, want, u.Query()["var-instance"])
 	})
 
 	t.Run("Org ID header is set when configured", func(t *testing.T) {
@@ -1098,7 +1403,6 @@ func TestGetPanelImage(t *testing.T) {
 // from a per-call orgId or carried from the connection. The render must be scoped
 // to it, and the deeplink withheld when it is not where the viewer would land.
 func TestGetPanelImageOrgIDOmitDeeplink(t *testing.T) {
-	testPNGData := []byte("test PNG")
 	grafanaCfg := mcpgrafana.GrafanaConfig{
 		URL:    "http://grafana.test",
 		APIKey: "test-api-key",
@@ -1135,30 +1439,38 @@ func TestGetPanelImageOrgIDOmitDeeplink(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Len(t, result.Content, 1)
-	image, ok := result.Content[0].(mcp.ImageContent)
+	image, ok := result.Content[0].(*mcp.ImageContent)
 	require.True(t, ok, "only content item should be ImageContent")
-	decoded, err := base64.StdEncoding.DecodeString(image.Data)
-	require.NoError(t, err)
+	decoded := image.Data
 	assert.Equal(t, testPNGData, decoded)
 }
 
 func TestGetPanelImageToolMeta(t *testing.T) {
 	tool := GetPanelImage.Tool
 	require.NotNil(t, tool.Meta, "get_panel_image should have _meta for MCP Apps")
-	require.NotNil(t, tool.Meta.AdditionalFields)
+	require.NotNil(t, tool.Meta)
 
-	ui, ok := tool.Meta.AdditionalFields["ui"].(map[string]any)
+	ui, ok := tool.Meta["ui"].(map[string]any)
 	require.True(t, ok, "expected _meta.ui to be a map")
 	assert.Equal(t, mcpgrafana.PanelViewerResourceURI, ui["resourceUri"])
 }
 
 // assertDeeplinkMeta checks the `_meta.ui.kind = "deeplink"` marker the
 // panel viewer uses to detect the deeplink content item.
-func assertDeeplinkMeta(t *testing.T, c mcp.TextContent) {
+func assertDeeplinkMeta(t *testing.T, c *mcp.TextContent) {
 	t.Helper()
 	require.NotNil(t, c.Meta)
-	require.NotNil(t, c.Meta.AdditionalFields)
-	ui, ok := c.Meta.AdditionalFields["ui"].(map[string]any)
-	require.True(t, ok, "expected _meta.ui to be a map, got %T", c.Meta.AdditionalFields["ui"])
+	ui, ok := c.Meta["ui"].(map[string]any)
+	require.True(t, ok, "expected _meta.ui to be a map, got %T", c.Meta["ui"])
 	assert.Equal(t, mcpgrafana.UIContentKindDeeplink, ui["kind"])
+}
+
+func TestBuildDashboardDeeplinkExplore(t *testing.T) {
+	link, err := buildDashboardDeeplink("http://grafana.example/", GetPanelImageParams{
+		Explore:   &RenderExplore{DatasourceUID: "prom-uid"},
+		TimeRange: &RenderTimeRange{From: "now-1h", To: "now"},
+	})
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(link, "http://grafana.example/explore?"), link)
+	assert.Contains(t, link, "panes=")
 }

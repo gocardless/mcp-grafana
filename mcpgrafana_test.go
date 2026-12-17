@@ -3,7 +3,10 @@ package mcpgrafana
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,11 +16,13 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-openapi/runtime/client"
 	grafana_client "github.com/grafana/grafana-openapi-client-go/client"
 	"github.com/grafana/grafana-openapi-client-go/client/datasources"
-	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/grafana/incident-go"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -28,6 +33,20 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 )
+
+// newCallToolRequest builds a *mcp.CallToolRequest for tests, marshaling args to json.RawMessage.
+func newCallToolRequest(name string, args map[string]any) *mcp.CallToolRequest {
+	argBytes, err := json.Marshal(args)
+	if err != nil {
+		panic(err)
+	}
+	return &mcp.CallToolRequest{
+		Params: &mcp.CallToolParamsRaw{
+			Name:      name,
+			Arguments: argBytes,
+		},
+	}
+}
 
 func TestExtractIncidentClientFromEnv(t *testing.T) {
 	t.Setenv("GRAFANA_URL", "http://my-test-url.grafana.com/")
@@ -82,6 +101,106 @@ func TestExtractIncidentClientFromHeaders(t *testing.T) {
 		require.NotNil(t, client)
 		assert.Equal(t, "http://configured.grafana.com/api/plugins/grafana-irm-app/resources/api/v1/", client.RemoteHost)
 	})
+}
+
+func TestIncidentClientAuth(t *testing.T) {
+	type captured struct {
+		auth        []string
+		accessToken string
+		idToken     string
+	}
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:secret"))
+
+	// Each builder returns the incident client and the context its tools would use.
+	builders := map[string]func(t *testing.T, apiKey string, basicAuth, obo bool) (*incident.Client, context.Context){
+		"env": func(t *testing.T, apiKey string, basicAuth, obo bool) (*incident.Client, context.Context) {
+			t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", apiKey)
+			if basicAuth {
+				t.Setenv("GRAFANA_USERNAME", "admin")
+				t.Setenv("GRAFANA_PASSWORD", "secret")
+			}
+			ctx := ExtractGrafanaInfoFromEnv(context.Background())
+			if obo {
+				ctx = MustWithOnBehalfOfAuth(ctx, "access-token", "id-token")
+			}
+			ctx = ExtractIncidentClientFromEnv(ctx)
+			return IncidentClientFromContext(ctx), ctx
+		},
+		"headers": func(t *testing.T, apiKey string, basicAuth, obo bool) (*incident.Client, context.Context) {
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			if apiKey != "" {
+				req.Header.Set(grafanaServiceAccountTokenHeader, apiKey)
+			}
+			if basicAuth {
+				req.SetBasicAuth("admin", "secret")
+			}
+			ctx := ExtractGrafanaInfoFromHeaders(context.Background(), req)
+			if obo {
+				ctx = MustWithOnBehalfOfAuth(ctx, "access-token", "id-token")
+			}
+			ctx = ExtractIncidentClientFromHeaders(ctx, req)
+			return IncidentClientFromContext(ctx), ctx
+		},
+		"cached": func(t *testing.T, apiKey string, basicAuth, obo bool) (*incident.Client, context.Context) {
+			cache := NewClientCache(nil)
+			t.Cleanup(cache.Close)
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			if apiKey != "" {
+				req.Header.Set(grafanaServiceAccountTokenHeader, apiKey)
+			}
+			if basicAuth {
+				req.SetBasicAuth("admin", "secret")
+			}
+			ctx := ExtractGrafanaInfoFromHeaders(context.Background(), req)
+			if obo {
+				ctx = MustWithOnBehalfOfAuth(ctx, "access-token", "id-token")
+			}
+			ctx = extractIncidentClientCached(cache)(ctx, req)
+			return IncidentClientFromContext(ctx), ctx
+		},
+	}
+
+	cases := []struct {
+		name      string
+		apiKey    string
+		basicAuth bool
+		obo       bool
+		want      captured
+	}{
+		{name: "basic auth without token", basicAuth: true, want: captured{auth: []string{basic}}},
+		{name: "token", apiKey: "glsa_token", want: captured{auth: []string{"Bearer glsa_token"}}},
+		{name: "token wins over basic auth", apiKey: "glsa_token", basicAuth: true, want: captured{auth: []string{"Bearer glsa_token"}}},
+		{name: "on-behalf-of without token", obo: true, want: captured{accessToken: "access-token", idToken: "id-token"}},
+	}
+
+	for builderName, build := range builders {
+		for _, tc := range cases {
+			t.Run(builderName+"/"+tc.name, func(t *testing.T) {
+				var got captured
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					got = captured{
+						auth:        r.Header.Values("Authorization"),
+						accessToken: r.Header.Get("X-Access-Token"),
+						idToken:     r.Header.Get("X-Grafana-Id"),
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{}`))
+				}))
+				defer srv.Close()
+				t.Setenv("GRAFANA_URL", srv.URL)
+				t.Setenv("GRAFANA_API_KEY", "")
+				t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "")
+				t.Setenv("GRAFANA_USERNAME", "")
+				t.Setenv("GRAFANA_PASSWORD", "")
+
+				client, ctx := build(t, tc.apiKey, tc.basicAuth, tc.obo)
+				require.NotNil(t, client)
+				_, err := incident.NewIncidentsService(client).GetIncident(ctx, incident.GetIncidentRequest{IncidentID: "1"})
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, got)
+			})
+		}
+	}
 }
 
 func TestExtractGrafanaInfoFromHeaders(t *testing.T) {
@@ -428,14 +547,9 @@ func TestToolTracingInstrumentation(t *testing.T) {
 		ctx := WithGrafanaConfig(context.Background(), config)
 
 		// Create a mock MCP request
-		request := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name: "test_tool",
-				Arguments: map[string]interface{}{
-					"message": "world",
-				},
-			},
-		}
+		request := newCallToolRequest("test_tool", map[string]any{
+			"message": "world",
+		})
 
 		// Execute the tool
 		result, err := tool.Handler(ctx, request)
@@ -481,14 +595,9 @@ func TestToolTracingInstrumentation(t *testing.T) {
 		ctx := WithGrafanaConfig(context.Background(), config)
 
 		// Create a mock MCP request that will cause failure
-		request := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name: "failing_tool",
-				Arguments: map[string]interface{}{
-					"shouldFail": true,
-				},
-			},
-		}
+		request := newCallToolRequest("failing_tool", map[string]any{
+			"shouldFail": true,
+		})
 
 		// Execute the tool (should fail)
 		result, err := tool.Handler(ctx, request)
@@ -538,14 +647,9 @@ func TestToolTracingInstrumentation(t *testing.T) {
 		ctx := WithGrafanaConfig(context.Background(), config)
 
 		// Create a mock MCP request
-		request := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name: "context_prop_tool",
-				Arguments: map[string]interface{}{
-					"message": "test",
-				},
-			},
-		}
+		request := newCallToolRequest("context_prop_tool", map[string]any{
+			"message": "test",
+		})
 
 		// Execute the tool (should always create spans for context propagation)
 		result, err := tool.Handler(ctx, request)
@@ -584,14 +688,9 @@ func TestToolTracingInstrumentation(t *testing.T) {
 		ctx := WithGrafanaConfig(context.Background(), config)
 
 		// Create a mock MCP request with potentially sensitive data
-		request := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name: "sensitive_tool",
-				Arguments: map[string]interface{}{
-					"sensitiveData": "user@example.com",
-				},
-			},
-		}
+		request := newCallToolRequest("sensitive_tool", map[string]any{
+			"sensitiveData": "user@example.com",
+		})
 
 		// Execute the tool (arguments should NOT be logged by default)
 		result, err := tool.Handler(ctx, request)
@@ -640,14 +739,9 @@ func TestToolTracingInstrumentation(t *testing.T) {
 		ctx := WithGrafanaConfig(context.Background(), config)
 
 		// Create a mock MCP request
-		request := mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name: "debug_tool",
-				Arguments: map[string]interface{}{
-					"safeData": "debug-value",
-				},
-			},
-		}
+		request := newCallToolRequest("debug_tool", map[string]any{
+			"safeData": "debug-value",
+		})
 
 		// Execute the tool (arguments SHOULD be logged when flag enabled)
 		result, err := tool.Handler(ctx, request)
@@ -763,29 +857,26 @@ func TestHTTPTracingConfiguration(t *testing.T) {
 func TestExtractTraceContext(t *testing.T) {
 	t.Run("no meta returns original context", func(t *testing.T) {
 		ctx := context.Background()
-		request := mcp.CallToolRequest{}
+		request := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}}
 		result := extractTraceContext(ctx, request)
 		assert.Equal(t, ctx, result)
 	})
 
 	t.Run("empty meta returns original context", func(t *testing.T) {
 		ctx := context.Background()
-		request := mcp.CallToolRequest{}
-		request.Params.Meta = &mcp.Meta{}
+		request := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}}
+		request.Params.Meta = mcp.Meta{}
 		result := extractTraceContext(ctx, request)
 		assert.Equal(t, ctx, result)
 	})
 
 	t.Run("valid traceparent extracts span context", func(t *testing.T) {
 		ctx := context.Background()
-		request := mcp.CallToolRequest{}
-		request.Params.Meta = &mcp.Meta{
-			AdditionalFields: map[string]any{
-				"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-			},
+		request := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}}
+		request.Params.Meta = mcp.Meta{
+			"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
 		}
 		result := extractTraceContext(ctx, request)
-		// Should have extracted a span context
 		sc := trace.SpanContextFromContext(result)
 		assert.True(t, sc.IsValid())
 		assert.Equal(t, "4bf92f3577b34da6a3ce929d0e0e4736", sc.TraceID().String())
@@ -794,11 +885,9 @@ func TestExtractTraceContext(t *testing.T) {
 
 	t.Run("invalid traceparent returns context unchanged", func(t *testing.T) {
 		ctx := context.Background()
-		request := mcp.CallToolRequest{}
-		request.Params.Meta = &mcp.Meta{
-			AdditionalFields: map[string]any{
-				"traceparent": "not-a-valid-traceparent",
-			},
+		request := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}}
+		request.Params.Meta = mcp.Meta{
+			"traceparent": "not-a-valid-traceparent",
 		}
 		result := extractTraceContext(ctx, request)
 		sc := trace.SpanContextFromContext(result)
@@ -1306,6 +1395,10 @@ func TestDebugLoggingRedactsSensitiveHeaders(t *testing.T) {
 		APIKey: "glsa_supersecrettoken1234",
 		Debug:  true,
 		Logger: logger,
+		ExtraHeaders: map[string]string{
+			"X-Grafana-Service-Account-Token": "glsa_forwarded_secret_1234",
+			"X-Grafana-Api-Key":               "legacy_forwarded_secret_1234",
+		},
 	}
 	transport, err := BuildTransport(cfg, mock, WithoutOtel())
 	require.NoError(t, err)
@@ -1316,10 +1409,14 @@ func TestDebugLoggingRedactsSensitiveHeaders(t *testing.T) {
 
 	// The actual request to the server must still carry the real token.
 	assert.Equal(t, "Bearer glsa_supersecrettoken1234", capturedReq.Header.Get("Authorization"))
+	assert.Equal(t, "glsa_forwarded_secret_1234", capturedReq.Header.Get("X-Grafana-Service-Account-Token"))
+	assert.Equal(t, "legacy_forwarded_secret_1234", capturedReq.Header.Get("X-Grafana-Api-Key"))
 
 	// The debug log output must NOT contain the full token.
 	logOutput := buf.String()
 	assert.NotContains(t, logOutput, "glsa_supersecrettoken1234")
+	assert.NotContains(t, logOutput, "glsa_forwarded_secret_1234")
+	assert.NotContains(t, logOutput, "legacy_forwarded_secret_1234")
 	// But it should contain the redacted version.
 	assert.Contains(t, logOutput, "Bear***1234")
 }
@@ -1405,22 +1502,15 @@ func TestServiceAccountTokenFromFile(t *testing.T) {
 		return path
 	}
 
-	t.Run("reads token from file", func(t *testing.T) {
+	t.Run("file-only returns the value and the path", func(t *testing.T) {
 		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "")
 		t.Setenv("GRAFANA_API_KEY", "")
-		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", writeToken(t, "file-token"))
+		path := writeToken(t, "file-token")
+		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", path)
 
-		_, apiKey := urlAndAPIKeyFromEnv(logger)
+		_, apiKey, tokenFile := urlAndAPIKeyFromEnv(logger)
 		assert.Equal(t, "file-token", apiKey)
-	})
-
-	t.Run("trims surrounding whitespace and newlines", func(t *testing.T) {
-		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "")
-		t.Setenv("GRAFANA_API_KEY", "")
-		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", writeToken(t, "  file-token\n"))
-
-		_, apiKey := urlAndAPIKeyFromEnv(logger)
-		assert.Equal(t, "file-token", apiKey)
+		assert.Equal(t, path, tokenFile)
 	})
 
 	t.Run("direct token takes precedence over file", func(t *testing.T) {
@@ -1428,17 +1518,20 @@ func TestServiceAccountTokenFromFile(t *testing.T) {
 		t.Setenv("GRAFANA_API_KEY", "")
 		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", writeToken(t, "file-token"))
 
-		_, apiKey := urlAndAPIKeyFromEnv(logger)
+		_, apiKey, tokenFile := urlAndAPIKeyFromEnv(logger)
 		assert.Equal(t, "direct-token", apiKey)
+		assert.Empty(t, tokenFile)
 	})
 
 	t.Run("file takes precedence over deprecated api key", func(t *testing.T) {
 		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "")
 		t.Setenv("GRAFANA_API_KEY", "deprecated-key")
-		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", writeToken(t, "file-token"))
+		path := writeToken(t, "file-token")
+		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", path)
 
-		_, apiKey := urlAndAPIKeyFromEnv(logger)
+		_, apiKey, tokenFile := urlAndAPIKeyFromEnv(logger)
 		assert.Equal(t, "file-token", apiKey)
+		assert.Equal(t, path, tokenFile)
 	})
 
 	t.Run("falls back to deprecated api key when file is missing", func(t *testing.T) {
@@ -1446,8 +1539,9 @@ func TestServiceAccountTokenFromFile(t *testing.T) {
 		t.Setenv("GRAFANA_API_KEY", "deprecated-key")
 		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", filepath.Join(t.TempDir(), "does-not-exist"))
 
-		_, apiKey := urlAndAPIKeyFromEnv(logger)
+		_, apiKey, tokenFile := urlAndAPIKeyFromEnv(logger)
 		assert.Equal(t, "deprecated-key", apiKey)
+		assert.Empty(t, tokenFile)
 	})
 
 	t.Run("empty file falls back to deprecated api key", func(t *testing.T) {
@@ -1455,22 +1549,9 @@ func TestServiceAccountTokenFromFile(t *testing.T) {
 		t.Setenv("GRAFANA_API_KEY", "deprecated-key")
 		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", writeToken(t, "\n  \n"))
 
-		_, apiKey := urlAndAPIKeyFromEnv(logger)
+		_, apiKey, tokenFile := urlAndAPIKeyFromEnv(logger)
 		assert.Equal(t, "deprecated-key", apiKey)
-	})
-
-	t.Run("rotated file is picked up on subsequent reads", func(t *testing.T) {
-		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "")
-		t.Setenv("GRAFANA_API_KEY", "")
-		path := writeToken(t, "old-token")
-		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", path)
-
-		_, apiKey := urlAndAPIKeyFromEnv(logger)
-		require.Equal(t, "old-token", apiKey)
-
-		require.NoError(t, os.WriteFile(path, []byte("new-token"), 0o600))
-		_, apiKey = urlAndAPIKeyFromEnv(logger)
-		assert.Equal(t, "new-token", apiKey)
+		assert.Empty(t, tokenFile)
 	})
 }
 
@@ -1753,10 +1834,7 @@ func clearSharedSettingsCache() {
 
 // clearNamespaceCache removes all entries from the namespaceCache for test isolation.
 func clearNamespaceCache() {
-	namespaceCache.Range(func(key, _ any) bool {
-		namespaceCache.Delete(key)
-		return true
-	})
+	namespaceCache.Purge()
 }
 
 // clearFrontendSettingsCaches clears every cache populated by a
@@ -1830,6 +1908,127 @@ func TestGrafanaNamespace(t *testing.T) {
 		assert.Equal(t, "org-2", ns1)
 		assert.Equal(t, "org-2", ns2)
 		assert.Equal(t, int32(1), atomic.LoadInt32(&calls), "frontend settings should be fetched once and cached")
+	})
+
+	// Without an org header Grafana answers for the org the credential belongs
+	// to, so callers with different credentials must not share a cached slot.
+	t.Run("does not share a namespace between credentials when no org is set", func(t *testing.T) {
+		t.Cleanup(clearNamespaceCache)
+		var calls int32
+		ts := newTestHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&calls, 1)
+			ns := map[string]string{"Bearer tok-a": "org-5", "Bearer tok-b": "org-7"}[r.Header.Get("Authorization")]
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"namespace": "` + ns + `"}`))
+		})
+
+		for range 2 { // the second round is served from the cache
+			for key, want := range map[string]string{"tok-a": "org-5", "tok-b": "org-7"} {
+				ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{URL: ts.URL, APIKey: key})
+				ns, err := GrafanaNamespace(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, want, ns, "credential %s", key)
+			}
+		}
+		assert.Equal(t, int32(2), atomic.LoadInt32(&calls), "one fetch per credential, then cached")
+	})
+
+	// On-behalf-of tokens rotate; keying on them would refetch on every rotation
+	// (the client cache excludes them for the same reason).
+	t.Run("ignores on-behalf-of tokens in the cache key", func(t *testing.T) {
+		t.Cleanup(clearNamespaceCache)
+		var calls int32
+		ts := newTestHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&calls, 1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"namespace": "stacks-1"}`))
+		})
+
+		for _, n := range []string{"1", "2"} {
+			ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{URL: ts.URL, APIKey: "tok", AccessToken: "access-" + n, IDToken: "id-" + n})
+			ns, err := GrafanaNamespace(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, "stacks-1", ns)
+		}
+		assert.Equal(t, int32(1), atomic.LoadInt32(&calls), "rotating on-behalf-of tokens must not cause refetches")
+	})
+
+	// GRAFANA_FORWARD_HEADERS may still list traceparent (older docs said to). It
+	// changes on every request and identifies nobody, so it must not split the slot.
+	t.Run("ignores forwarded trace headers in the cache key", func(t *testing.T) {
+		t.Cleanup(clearNamespaceCache)
+		var calls int32
+		ts := newTestHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&calls, 1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"namespace": "org-5"}`))
+		})
+
+		for i, name := range []string{"traceparent", "Traceparent", "tracestate", "baggage"} {
+			ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{
+				URL: ts.URL, APIKey: "tok", ExtraHeaders: map[string]string{name: "value-" + strconv.Itoa(i)},
+			})
+			ns, err := GrafanaNamespace(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, "org-5", ns)
+		}
+		assert.Equal(t, int32(1), atomic.LoadInt32(&calls), "trace headers must not cause refetches")
+	})
+
+	// Any other forwarded header may identify the caller (an auth proxy's user
+	// header, say), so it has to keep callers apart.
+	t.Run("does not share a namespace between callers with different forwarded identity headers", func(t *testing.T) {
+		t.Cleanup(clearNamespaceCache)
+		ts := newTestHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
+			ns := map[string]string{"alice": "org-5", "bob": "org-7"}[r.Header.Get("X-WEBAUTH-USER")]
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"namespace": "` + ns + `"}`))
+		})
+
+		for user, want := range map[string]string{"alice": "org-5", "bob": "org-7"} {
+			ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{URL: ts.URL, ExtraHeaders: map[string]string{"X-WEBAUTH-USER": user}})
+			ns, err := GrafanaNamespace(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, want, ns, "caller %s", user)
+		}
+	})
+
+	// A forwarded header that changes on every request (a request ID) cannot be
+	// told apart from an identity header, so it misses the cache; the cache must
+	// still not grow with it.
+	t.Run("stays bounded when a forwarded header changes on every request", func(t *testing.T) {
+		t.Cleanup(clearNamespaceCache)
+		ts := newTestHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"namespace": "org-5"}`))
+		})
+
+		for i := range clientCacheMaxSize + 50 {
+			ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{
+				URL: ts.URL, APIKey: "tok", ExtraHeaders: map[string]string{"X-Request-Id": strconv.Itoa(i)},
+			})
+			_, err := GrafanaNamespace(ctx)
+			require.NoError(t, err)
+		}
+		assert.Equal(t, clientCacheMaxSize, namespaceCache.Len())
+	})
+
+	t.Run("shares a namespace between credentials when the org is pinned", func(t *testing.T) {
+		t.Cleanup(clearNamespaceCache)
+		var calls int32
+		ts := newTestHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&calls, 1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"namespace": "org-3"}`))
+		})
+
+		for _, key := range []string{"tok-a", "tok-b"} {
+			ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{URL: ts.URL, APIKey: key, OrgID: 3})
+			ns, err := GrafanaNamespace(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, "org-3", ns)
+		}
+		assert.Equal(t, int32(1), atomic.LoadInt32(&calls), "X-Grafana-Org-Id pins the org, so the credential is irrelevant")
 	})
 }
 
@@ -1919,6 +2118,52 @@ func TestGrafanaVersion(t *testing.T) {
 		assert.Equal(t, "12.1.0", GrafanaVersion(WithGrafanaConfig(context.Background(), GrafanaConfig{URL: ts.URL, OrgID: 7})))
 		assert.Equal(t, int32(1), atomic.LoadInt32(&calls), "version cache should not be partitioned by org")
 	})
+}
+
+// TestResetFrontendSettingsCacheForTesting covers a fake Grafana that gets the
+// port of an earlier one, so both have the same URL. Without a reset, the second
+// server's settings are never fetched (issue #1827).
+func TestResetFrontendSettingsCacheForTesting(t *testing.T) {
+	t.Cleanup(ResetFrontendSettingsCacheForTesting)
+	ResetFrontendSettingsCacheForTesting()
+
+	serveOn := func(addr, body string) *httptest.Server {
+		ln, err := net.Listen("tcp", addr)
+		require.NoError(t, err)
+		ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		}))
+		ts.Listener = ln
+		ts.Start()
+		t.Cleanup(ts.Close)
+		return ts
+	}
+
+	// The first server reports a namespace but no version, as many tool tests do.
+	first := serveOn("127.0.0.1:0", `{"namespace": "default"}`)
+	firstCtx := WithGrafanaConfig(context.Background(), GrafanaConfig{URL: first.URL})
+	require.Equal(t, "", GrafanaVersion(firstCtx))
+	ns, err := GrafanaNamespace(firstCtx)
+	require.NoError(t, err)
+	require.Equal(t, "default", ns)
+	first.Close()
+
+	second := serveOn(first.Listener.Addr().String(), `{"namespace": "stacks-1", "buildInfo": {"version": "12.3.0"}}`)
+	require.Equal(t, first.URL, second.URL)
+	ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{URL: second.URL})
+
+	assert.Equal(t, "", GrafanaVersion(ctx), "the first server's answer is still cached for this URL")
+	ns, err = GrafanaNamespace(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "default", ns, "the first server's answer is still cached for this URL")
+
+	ResetFrontendSettingsCacheForTesting()
+
+	assert.Equal(t, "12.3.0", GrafanaVersion(ctx))
+	ns, err = GrafanaNamespace(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "stacks-1", ns)
 }
 
 func TestFetchPublicURL(t *testing.T) {
@@ -2089,7 +2334,7 @@ func TestFetchPublicURL(t *testing.T) {
 	})
 }
 
-func TestNewGrafanaClientFetchesPublicURL(t *testing.T) {
+func TestGrafanaPublicURLFetchesOnFirstUse(t *testing.T) {
 	t.Cleanup(clearSharedSettingsCache)
 
 	t.Run("stores public URL from frontend settings", func(t *testing.T) {
@@ -2105,7 +2350,7 @@ func TestNewGrafanaClientFetchesPublicURL(t *testing.T) {
 
 		ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{})
 		gc := NewGrafanaClient(ctx, ts.URL, "test-key", nil)
-		assert.Equal(t, "https://public.grafana.example.com", gc.PublicURL)
+		assert.Equal(t, "https://public.grafana.example.com", GrafanaPublicURL(WithGrafanaClient(ctx, gc)))
 	})
 
 	t.Run("public URL is empty when fetch fails", func(t *testing.T) {
@@ -2120,14 +2365,14 @@ func TestNewGrafanaClientFetchesPublicURL(t *testing.T) {
 
 		ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{})
 		gc := NewGrafanaClient(ctx, ts.URL, "test-key", nil)
-		assert.Equal(t, "", gc.PublicURL)
+		assert.Equal(t, "", GrafanaPublicURL(WithGrafanaClient(ctx, gc)))
 	})
 }
 
-func TestNewGrafanaClientFetchesVersion(t *testing.T) {
+func TestGrafanaVersionFetchesOnFirstUse(t *testing.T) {
 	t.Cleanup(clearFrontendSettingsCaches)
 
-	t.Run("one settings request populates both public URL and version", func(t *testing.T) {
+	t.Run("public URL and version are fetched once, on first use", func(t *testing.T) {
 		t.Cleanup(clearFrontendSettingsCaches)
 		var settingsCalls int32
 		ts := newTestHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -2143,11 +2388,21 @@ func TestNewGrafanaClientFetchesVersion(t *testing.T) {
 
 		ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{})
 		gc := NewGrafanaClient(ctx, ts.URL, "test-key", nil)
+		assert.Zero(t, atomic.LoadInt32(&settingsCalls), "building a client must not fetch settings")
+		ctx = WithGrafanaClient(ctx, gc)
 
-		assert.Equal(t, "https://public.grafana.example.com", gc.PublicURL)
-		assert.Equal(t, "12.1.0", gc.Version)
+		for range 2 {
+			assert.Equal(t, "https://public.grafana.example.com", GrafanaPublicURL(ctx))
+			assert.Equal(t, "12.1.0", GrafanaVersion(ctx))
+		}
 		assert.Equal(t, int32(1), atomic.LoadInt32(&settingsCalls),
 			"the public URL and the version must come from a single frontend-settings request")
+
+		// A client built after the fetch is filled from the cache.
+		again := NewGrafanaClient(ctx, ts.URL, "test-key", nil)
+		assert.Equal(t, "https://public.grafana.example.com", again.PublicURL)
+		assert.Equal(t, "12.1.0", again.Version)
+		assert.Equal(t, int32(1), atomic.LoadInt32(&settingsCalls))
 	})
 
 	t.Run("version is empty when the fetch fails", func(t *testing.T) {
@@ -2162,15 +2417,16 @@ func TestNewGrafanaClientFetchesVersion(t *testing.T) {
 		})
 
 		ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{})
-		gc := NewGrafanaClient(ctx, ts.URL, "test-key", nil)
-		assert.Empty(t, gc.Version, "an unreadable settings endpoint means unknown, not old")
-		assert.Empty(t, gc.PublicURL)
+		ctx = WithGrafanaClient(ctx, NewGrafanaClient(ctx, ts.URL, "test-key", nil))
+		assert.Empty(t, GrafanaVersion(ctx), "an unreadable settings endpoint means unknown, not old")
+		assert.Empty(t, GrafanaPublicURL(ctx))
 	})
 }
 
 // TestFrontendSettingsSharedByAllConsumers pins the point of the shared cache:
-// building a client is the only request to /api/frontend/settings, and the
-// version and namespace lookups that follow are served from the caches it warmed.
+// the first read of the public URL is the only request to
+// /api/frontend/settings, and the version and namespace lookups that follow
+// are served from the caches it warmed.
 func TestFrontendSettingsSharedByAllConsumers(t *testing.T) {
 	t.Cleanup(clearFrontendSettingsCaches)
 
@@ -2186,11 +2442,13 @@ func TestFrontendSettingsSharedByAllConsumers(t *testing.T) {
 		_, _ = w.Write([]byte(`[]`))
 	})
 
-	ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{URL: ts.URL})
+	// As in production, the config in ctx and the client carry the same
+	// credentials; the namespace is keyed on them when no org is set.
+	ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{URL: ts.URL, APIKey: "test-key"})
 	gc := NewGrafanaClient(ctx, ts.URL, "test-key", nil)
 	ctx = WithGrafanaClient(ctx, gc)
 
-	assert.Equal(t, "https://public.grafana.example.com", gc.PublicURL)
+	assert.Equal(t, "https://public.grafana.example.com", GrafanaPublicURL(ctx))
 	assert.Equal(t, "12.1.0", GrafanaVersion(ctx))
 	ns, err := GrafanaNamespace(ctx)
 	require.NoError(t, err)
@@ -2198,6 +2456,28 @@ func TestFrontendSettingsSharedByAllConsumers(t *testing.T) {
 
 	assert.Equal(t, int32(1), atomic.LoadInt32(&calls),
 		"public URL, version and namespace must share one frontend-settings fetch")
+}
+
+// TestNewGrafanaClientTrimsTrailingSlashFromConfiguredURL guards against a
+// regression where a configured Grafana URL with a trailing slash (e.g.
+// "https://foo.grafana.net/") produced a double-slashed request path
+// ("//api/frontend/settings"). NewGrafanaClient trims it up front so every
+// path built from the URL -- the OpenAPI client's base path and the
+// frontend-settings fetch alike -- stays well-formed.
+func TestNewGrafanaClientTrimsTrailingSlashFromConfiguredURL(t *testing.T) {
+	t.Cleanup(clearFrontendSettingsCaches)
+
+	var gotPath string
+	ts := newTestHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"appUrl": "https://public.grafana.example.com", "buildInfo": {"version": "12.1.0"}}`))
+	})
+
+	ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{})
+	gc := NewGrafanaClient(ctx, ts.URL+"/", "test-key", nil)
+	assert.Equal(t, "https://public.grafana.example.com", GrafanaPublicURL(WithGrafanaClient(ctx, gc)))
+	assert.Equal(t, "/api/frontend/settings", gotPath)
 }
 
 // TestNamespaceIsNotSharedAcrossOrgs guards the reason the namespace keeps its
@@ -2843,10 +3123,16 @@ func TestDefaultOrgWarningSuppressedWithDynamicMultiOrg(t *testing.T) {
 		return ctx, req
 	}
 
-	t.Run("warns without dynamic multi-org", func(t *testing.T) {
+	t.Run("per-request note is debug only", func(t *testing.T) {
 		var buf bytes.Buffer
 		ctx, req := newRequestCtx(slog.New(slog.NewTextHandler(&buf, nil)))
 		ExtractGrafanaClientFromHeaders(ctx, req)
+		assert.NotContains(t, buf.String(), "using default org", "no warning on every request")
+
+		buf.Reset()
+		ctx, req = newRequestCtx(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		ExtractGrafanaClientFromHeaders(ctx, req)
+		assert.Contains(t, buf.String(), "level=DEBUG")
 		assert.Contains(t, buf.String(), "using default org")
 	})
 
@@ -2872,4 +3158,358 @@ func TestDefaultOrgWarningSuppressedWithDynamicMultiOrg(t *testing.T) {
 		extractGrafanaClientCached(cache)(ctx, req)
 		assert.NotContains(t, buf.String(), "using default org")
 	})
+}
+
+func TestEnvIgnoresUnsubstitutedMCPBPlaceholders(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+
+	t.Run("blank token field falls back to basic auth", func(t *testing.T) {
+		t.Setenv("GRAFANA_URL", "http://localhost:3000")
+		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "${user_config.service_account_token}")
+		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", "")
+		t.Setenv("GRAFANA_API_KEY", "")
+		t.Setenv("GRAFANA_USERNAME", "admin")
+		t.Setenv("GRAFANA_PASSWORD", "secret")
+
+		_, apiKey, _ := urlAndAPIKeyFromEnv(logger)
+		assert.Empty(t, apiKey)
+		auth := userAndPassFromEnv()
+		require.NotNil(t, auth)
+		password, _ := auth.Password()
+		assert.Equal(t, "admin", auth.Username())
+		assert.Equal(t, "secret", password)
+	})
+
+	t.Run("blank username and password fields disable basic auth", func(t *testing.T) {
+		t.Setenv("GRAFANA_USERNAME", "${user_config.username}")
+		t.Setenv("GRAFANA_PASSWORD", "${user_config.password}")
+
+		assert.Nil(t, userAndPassFromEnv())
+	})
+
+	t.Run("blank org id field is ignored", func(t *testing.T) {
+		t.Setenv("GRAFANA_ORG_ID", "${user_config.org_id}")
+
+		assert.Equal(t, int64(0), orgIdFromEnv(logger))
+	})
+}
+
+// The startup warning replaces the per-request one: it fires once when
+// GRAFANA_ORG_ID is unset, and not when it is set or under dynamic multi-org.
+func TestWarnIfOrgIDUnset(t *testing.T) {
+	warn := func() string {
+		var buf bytes.Buffer
+		WarnIfOrgIDUnset(slog.New(slog.NewTextHandler(&buf, nil)))
+		return buf.String()
+	}
+
+	t.Run("warns when unset", func(t *testing.T) {
+		t.Setenv("GRAFANA_ORG_ID", "")
+		out := warn()
+		assert.Contains(t, out, "level=WARN")
+		assert.Contains(t, out, "GRAFANA_ORG_ID is not set")
+	})
+
+	t.Run("silent when set", func(t *testing.T) {
+		t.Setenv("GRAFANA_ORG_ID", "2")
+		assert.Empty(t, warn())
+	})
+
+	t.Run("silent with dynamic multi-org", func(t *testing.T) {
+		t.Setenv("GRAFANA_ORG_ID", "")
+		DynamicMultiOrgEnabled = true
+		t.Cleanup(func() { DynamicMultiOrgEnabled = false })
+		assert.Empty(t, warn())
+	})
+}
+
+// Building a Grafana client happens on every HTTP JSON-RPC message, discovery
+// included, so it must not dial Grafana. Neither the bare constructor nor the
+// composed HTTP context function (uncached and cached) may make a request.
+func TestBuildingGrafanaClientMakesNoRequests(t *testing.T) {
+	t.Cleanup(clearFrontendSettingsCaches)
+	clearFrontendSettingsCaches()
+
+	var calls int32
+	ts := newTestHTTPServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		http.Error(w, "unreachable", http.StatusServiceUnavailable)
+	})
+	t.Setenv("GRAFANA_URL", ts.URL)
+	t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "env-token")
+
+	ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{})
+	gc := NewGrafanaClient(ctx, ts.URL, "test-key", nil)
+	require.NotNil(t, gc)
+
+	req, err := http.NewRequest(http.MethodPost, "http://mcp.example.com/mcp", nil)
+	require.NoError(t, err)
+	got := ComposedHTTPContextFunc(GrafanaConfig{})(context.Background(), req)
+	require.NotNil(t, GrafanaClientFromContext(got))
+
+	cache := NewClientCache(nil)
+	t.Cleanup(cache.Close)
+	got = ComposedHTTPContextFunc(GrafanaConfig{}, cache)(context.Background(), req)
+	require.NotNil(t, GrafanaClientFromContext(got))
+
+	assert.Zero(t, atomic.LoadInt32(&calls))
+}
+
+func TestGrafanaConfigTimeoutOr(t *testing.T) {
+	assert.Equal(t, 30*time.Second, GrafanaConfig{}.TimeoutOr(30*time.Second))
+	assert.Equal(t, 5*time.Second, GrafanaConfig{Timeout: 5 * time.Second}.TimeoutOr(30*time.Second))
+}
+
+// writeTokenFile writes contents to a fresh token file and returns its path.
+func writeTokenFile(t *testing.T, contents string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
+	return path
+}
+
+// TestTokenFileRefreshMiddlewareRotates pins the bug in #1768: over stdio the
+// token file was read once at startup, so a rotation was ignored until restart.
+// The middleware must re-read it on every call.
+func TestTokenFileRefreshMiddlewareRotates(t *testing.T) {
+	path := writeTokenFile(t, "t1\n")
+
+	var seen []string
+	inner := func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
+		seen = append(seen, GrafanaConfigFromContext(ctx).APIKey)
+		return NewToolResultText("ok"), nil
+	}
+	handler := TokenFileRefreshMiddleware()(inner)
+
+	ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{URL: "http://grafana.test", TokenFile: path, APIKey: "old"})
+	_, err := handler(ctx, "tools/call", nil)
+	require.NoError(t, err)
+
+	// Surrounding whitespace is trimmed, as at startup.
+	require.NoError(t, os.WriteFile(path, []byte("t2"), 0o600))
+	_, err = handler(ctx, "tools/call", nil)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"t1", "t2"}, seen)
+}
+
+// TestTokenFileRefreshMiddlewareUnreadableKeepsPrevious verifies a transient
+// read error (a mounted Secret mid-update) never fails the call or drops auth.
+func TestTokenFileRefreshMiddlewareUnreadableKeepsPrevious(t *testing.T) {
+	path := writeTokenFile(t, "t1")
+
+	var seen []string
+	inner := func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
+		seen = append(seen, GrafanaConfigFromContext(ctx).APIKey)
+		return NewToolResultText("ok"), nil
+	}
+	handler := TokenFileRefreshMiddleware()(inner)
+
+	ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{URL: "http://grafana.test", TokenFile: path, APIKey: "old"})
+	_, err := handler(ctx, "tools/call", nil)
+	require.NoError(t, err)
+
+	require.NoError(t, os.Remove(path))
+	_, err = handler(ctx, "tools/call", nil)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"t1", "t1"}, seen)
+}
+
+// TestTokenFileRefreshMiddlewareNoFileIsPassThrough verifies the middleware
+// leaves inline-token and basic-auth connections completely untouched.
+func TestTokenFileRefreshMiddlewareNoFileIsPassThrough(t *testing.T) {
+	var got GrafanaConfig
+	inner := func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
+		got = GrafanaConfigFromContext(ctx)
+		return NewToolResultText("ok"), nil
+	}
+	handler := TokenFileRefreshMiddleware()(inner)
+
+	ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{URL: "http://grafana.test", APIKey: "inline"})
+	_, err := handler(ctx, "tools/call", nil)
+	require.NoError(t, err)
+
+	assert.Equal(t, "inline", got.APIKey)
+	assert.Empty(t, got.TokenFile)
+}
+
+// TestTokenFileRefreshMiddlewareRebuildsIncidentClient covers the second
+// client built once at startup from the token value: the Incident client bakes
+// its bearer token into BeforeRequest, so it must be rebuilt on rotation too.
+func TestTokenFileRefreshMiddlewareRebuildsIncidentClient(t *testing.T) {
+	path := writeTokenFile(t, "t1")
+	t.Setenv("GRAFANA_URL", "http://grafana.test")
+	t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "")
+	t.Setenv("GRAFANA_API_KEY", "")
+	t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", path)
+
+	ctx := ExtractGrafanaInfoFromEnv(context.Background())
+	ctx = ExtractIncidentClientFromEnv(ctx)
+
+	var incidentAuth []string
+	inner := func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
+		c := IncidentClientFromContext(ctx)
+		require.NotNil(t, c)
+		if c.BeforeRequest != nil {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			require.NoError(t, c.BeforeRequest(req))
+			incidentAuth = append(incidentAuth, req.Header.Get("Authorization"))
+		} else {
+			incidentAuth = append(incidentAuth, "")
+		}
+		return NewToolResultText("ok"), nil
+	}
+	handler := TokenFileRefreshMiddleware()(inner)
+
+	_, err := handler(ctx, "tools/call", nil)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(path, []byte("t2"), 0o600))
+	_, err = handler(ctx, "tools/call", nil)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"Bearer t1", "Bearer t2"}, incidentAuth)
+}
+
+// TestURLAndAPIKeyFromEnvTokenFile pins the token-source precedence now that a
+// file-backed token is carried as a path rather than read into APIKey.
+func TestURLAndAPIKeyFromEnvTokenFile(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+
+	t.Run("file only returns the trimmed value and the path", func(t *testing.T) {
+		path := writeTokenFile(t, "file-token\n")
+		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "")
+		t.Setenv("GRAFANA_API_KEY", "")
+		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", path)
+
+		_, apiKey, tokenFile := urlAndAPIKeyFromEnv(logger)
+		assert.Equal(t, "file-token", apiKey)
+		assert.Equal(t, path, tokenFile)
+	})
+
+	t.Run("inline token wins over the file", func(t *testing.T) {
+		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "inline-token")
+		t.Setenv("GRAFANA_API_KEY", "")
+		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", writeTokenFile(t, "file-token"))
+
+		_, apiKey, tokenFile := urlAndAPIKeyFromEnv(logger)
+		assert.Equal(t, "inline-token", apiKey)
+		assert.Empty(t, tokenFile)
+	})
+
+	t.Run("neither returns empties", func(t *testing.T) {
+		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "")
+		t.Setenv("GRAFANA_API_KEY", "")
+		t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", "")
+
+		_, apiKey, tokenFile := urlAndAPIKeyFromEnv(logger)
+		assert.Empty(t, apiKey)
+		assert.Empty(t, tokenFile)
+	})
+}
+
+// TestExtractGrafanaInfoFromEnvWithTokenFile verifies the startup config carries
+// both the resolved value (for the clients built at startup and the HTTP
+// transports) and the path (for the stdio per-request refresh).
+func TestExtractGrafanaInfoFromEnvWithTokenFile(t *testing.T) {
+	path := writeTokenFile(t, "file-token\n")
+	t.Setenv("GRAFANA_URL", "http://grafana.test")
+	t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "")
+	t.Setenv("GRAFANA_API_KEY", "")
+	t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", path)
+
+	config := GrafanaConfigFromContext(ExtractGrafanaInfoFromEnv(context.Background()))
+	assert.Equal(t, "file-token", config.APIKey)
+	assert.Equal(t, path, config.TokenFile)
+}
+
+// TestExtractGrafanaInfoFromReqTokenFile is the HTTP transport's path: a
+// deployment with only GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE set must still send
+// the token when no request header supplies one.
+func TestExtractGrafanaInfoFromReqTokenFile(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	path := writeTokenFile(t, "file-token\n")
+	t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "")
+	t.Setenv("GRAFANA_API_KEY", "")
+	t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", path)
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	_, apiKey, _, _ := extractKeyGrafanaInfoFromReq(req, logger)
+	assert.Equal(t, "file-token", apiKey)
+}
+
+// TestTokenFileRefreshMiddlewareUnreadableFirstCallUsesStartupToken covers a
+// Secret that is unreadable before the first tool call: the token resolved at
+// startup must still be used rather than sending no bearer at all.
+func TestTokenFileRefreshMiddlewareUnreadableFirstCallUsesStartupToken(t *testing.T) {
+	var seen []string
+	inner := func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
+		seen = append(seen, GrafanaConfigFromContext(ctx).APIKey)
+		return NewToolResultText("ok"), nil
+	}
+	handler := TokenFileRefreshMiddleware()(inner)
+
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	ctx := WithGrafanaConfig(context.Background(), GrafanaConfig{URL: "http://grafana.test", TokenFile: missing, APIKey: "startup-token"})
+	_, err := handler(ctx, "tools/call", nil)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"startup-token"}, seen)
+}
+
+// TestTokenFileRefreshMiddlewareDoesNotRebuildIncidentClientWhenUnchanged pins
+// the rebuild to a token change and, crucially, that every later call with the
+// rotated token keeps using the rebuilt client. Each call starts from the
+// startup context, so injecting the new client only on the call that observes
+// the rotation would silently fall back to the startup bearer afterwards.
+func TestTokenFileRefreshMiddlewareDoesNotRebuildIncidentClientWhenUnchanged(t *testing.T) {
+	path := writeTokenFile(t, "t1")
+	t.Setenv("GRAFANA_URL", "http://grafana.test")
+	t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN", "")
+	t.Setenv("GRAFANA_API_KEY", "")
+	t.Setenv("GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", path)
+
+	ctx := ExtractGrafanaInfoFromEnv(context.Background())
+	ctx = ExtractIncidentClientFromEnv(ctx)
+	startup := IncidentClientFromContext(ctx)
+	require.NotNil(t, startup)
+	require.NotNil(t, startup.BeforeRequest)
+
+	var seen []*incident.Client
+	var auth []string
+	inner := func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
+		c := IncidentClientFromContext(ctx)
+		require.NotNil(t, c)
+		seen = append(seen, c)
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		require.NoError(t, c.BeforeRequest(req))
+		auth = append(auth, req.Header.Get("Authorization"))
+		return NewToolResultText("ok"), nil
+	}
+	handler := TokenFileRefreshMiddleware()(inner)
+
+	call := func() {
+		t.Helper()
+		_, err := handler(ctx, "tools/call", nil)
+		require.NoError(t, err)
+	}
+
+	call()
+	call()
+	require.Len(t, seen, 2)
+	assert.Same(t, startup, seen[0])
+	assert.Same(t, startup, seen[1], "an unchanged token must keep the startup client")
+
+	require.NoError(t, os.WriteFile(path, []byte("t2"), 0o600))
+	call()
+	require.Len(t, seen, 3)
+	assert.NotSame(t, startup, seen[2], "a rotated token must rebuild the Incident client")
+
+	call()
+	require.Len(t, seen, 4)
+	assert.Same(t, seen[2], seen[3], "a later call with the rotated token must reuse the rebuilt client")
+	assert.NotSame(t, startup, seen[3], "a later call must not fall back to the startup client")
+
+	assert.Equal(t, []string{"Bearer t1", "Bearer t1", "Bearer t2", "Bearer t2"}, auth)
 }

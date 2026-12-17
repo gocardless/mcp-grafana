@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/grafana/mcp-grafana/observability"
+	"github.com/grafana/mcp-grafana/v2/observability"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -24,8 +24,11 @@ func TestToolMetricDimsMatchToolEnums(t *testing.T) {
 		toolName string
 		params   any
 	}{
-		{"alerting_manage_rules", ManageRulesReadWriteParams{}},
+		{"alerting_rules_read", ManageRulesReadParams{}},
+		{"alerting_rules_write", ManageRulesWriteParams{}},
 		{"alerting_manage_routing", ManageRoutingParams{}},
+		{"get_dbo11y_instance_detail", GetDbo11yInstanceDetailParams{}},
+		{"get_dbo11y_query_detail", GetDbo11yQueryDetailParams{}},
 		{"agento11y_manage_conversations", ManageAgento11yConversationsParams{}},
 		{"agento11y_manage_generations", ManageAgento11yGenerationsParams{}},
 		{"agento11y_manage_experiments", ManageAgento11yExperimentsReadWriteParams{}},

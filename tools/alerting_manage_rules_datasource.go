@@ -6,11 +6,16 @@ import (
 	"strings"
 	"time"
 
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
+	"github.com/grafana/mcp-grafana/v2/internal/datasource"
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 )
 
-func listDatasourceAlertRules(ctx context.Context, dsUID string, opts *GetRulesOpts, labelSelectors []Selector) ([]alertRuleSummary, error) {
-	ds, err := getDatasourceByUID(ctx, GetDatasourceByUIDParams{UID: dsUID})
+func listDatasourceAlertRules(ctx context.Context, dsUID string, opts *GetRulesOpts, labelSelectors []Selector, cursor string) (*alertRuleList, error) {
+	// Bound the entire scan, rather than giving every page a fresh timeout.
+	ctx, cancel := context.WithTimeout(ctx, mcpgrafana.GrafanaConfigFromContext(ctx).TimeoutOr(mcpgrafana.DefaultGrafanaClientTimeout))
+	defer cancel()
+	ds, err := datasource.ByUID(ctx, dsUID)
 	if err != nil {
 		return nil, fmt.Errorf("datasource %s: %w", dsUID, err)
 	}
@@ -24,39 +29,33 @@ func listDatasourceAlertRules(ctx context.Context, dsUID string, opts *GetRulesO
 		return nil, fmt.Errorf("creating alerting client: %w", err)
 	}
 
-	rulesResp, err := client.GetDatasourceRules(ctx, dsUID, opts)
-	if err != nil {
-		return nil, fmt.Errorf("querying datasource %s rules: %w", dsUID, err)
-	}
-
-	summaries := convertPrometheusRulesToSummary(rulesResp)
-
-	// The Grafana datasource endpoint proxies to upstream Prometheus/Mimir, which
-	// uses a different rule_type parameter name and value set. Filter client-side
-	// so callers get consistent behavior regardless of whether the proxy honors it.
-	if opts != nil && opts.RuleType != "" {
-		summaries = filterSummaryByRuleType(summaries, opts.RuleType)
-	}
-
-	// The upstream Prometheus/Mimir ruler API does not support the search.rule_name
-	// parameter at all, so it is silently ignored by the proxy. Filter client-side
-	// so callers get consistent behavior across both list paths.
-	if opts != nil && opts.RuleName != "" {
-		summaries = filterSummaryByRuleName(summaries, opts.RuleName)
-	}
-
-	if len(labelSelectors) > 0 {
-		summaries, err = filterSummaryByLabels(summaries, labelSelectors)
+	fetch := func(ctx context.Context, token string) ([]alertRuleSummary, string, error) {
+		rulesResp, err := client.GetDatasourceRules(ctx, dsUID, opts, token)
 		if err != nil {
-			return nil, fmt.Errorf("filtering rules: %w", err)
+			return nil, "", fmt.Errorf("querying rules: %w", err)
 		}
+		page := convertPrometheusRulesToSummary(&rulesResp.RulesResult)
+		// Keep local filtering for backends that ignore type, and preserve
+		// substring name matching and the existing label selector semantics.
+		if opts != nil && opts.RuleType != "" {
+			page = filterSummaryByRuleType(page, opts.RuleType)
+		}
+		if opts != nil && opts.RuleName != "" {
+			page = filterSummaryByRuleName(page, opts.RuleName)
+		}
+		if len(labelSelectors) > 0 {
+			page, err = filterSummaryByLabels(page, labelSelectors)
+			if err != nil {
+				return nil, "", fmt.Errorf("filtering rules: %w", err)
+			}
+		}
+		return page, rulesResp.NextToken, nil
 	}
-
-	if opts != nil {
-		summaries = applyRuleLimit(summaries, opts.RuleLimit)
+	list, err := collectRules(ctx, fetch, ruleLimitOrDefault(opts), cursor)
+	if err != nil {
+		return nil, fmt.Errorf("datasource %s: %w", dsUID, err)
 	}
-
-	return summaries, nil
+	return list, nil
 }
 
 func isRulerDatasource(dsType string) bool {
@@ -67,7 +66,7 @@ func isRulerDatasource(dsType string) bool {
 
 // convertPrometheusRulesToSummary flattens a ruler rules response into
 // alertRuleSummary entries. Both alerting and recording rules are emitted —
-// recording rules populate Query/Labels/Health/LastEvaluation but leave the
+// recording rules populate Query/Labels/Health/LastEvaluation/LastError but leave the
 // alerting-only fields (state, for, annotations) empty.
 func convertPrometheusRulesToSummary(result *v1.RulesResult) []alertRuleSummary {
 	if result == nil {
@@ -82,6 +81,7 @@ func convertPrometheusRulesToSummary(result *v1.RulesResult) []alertRuleSummary 
 				rules = append(rules, alertRuleSummary{
 					Title:          r.Name,
 					Type:           "alerting",
+					Namespace:      group.File,
 					RuleGroup:      group.Name,
 					Query:          r.Query,
 					Labels:         labelMap(r.Labels),
@@ -89,17 +89,20 @@ func convertPrometheusRulesToSummary(result *v1.RulesResult) []alertRuleSummary 
 					State:          normalizeState(string(r.State)),
 					Health:         string(r.Health),
 					LastEvaluation: formatRuleEvalTime(r.LastEvaluation),
+					LastError:      r.LastError,
 					For:            formatDuration(r.Duration),
 				})
 			case v1.RecordingRule:
 				rules = append(rules, alertRuleSummary{
 					Title:          r.Name,
 					Type:           "recording",
+					Namespace:      group.File,
 					RuleGroup:      group.Name,
 					Query:          r.Query,
 					Labels:         labelMap(r.Labels),
 					Health:         string(r.Health),
 					LastEvaluation: formatRuleEvalTime(r.LastEvaluation),
+					LastError:      r.LastError,
 				})
 			}
 		}

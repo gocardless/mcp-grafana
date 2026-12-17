@@ -28,21 +28,12 @@ datasources:
     url: http://pyroscope:4040
     isDefault: false
   - name: Tempo
-    id: 4
     uid: tempo
     type: tempo
     access: proxy
     url: http://tempo:3200
     isDefault: false
-  - name: Tempo Secondary
-    id: 5
-    uid: tempo-secondary
-    type: tempo
-    access: proxy
-    url: http://tempo2:3201
-    isDefault: false
   - name: Alertmanager
-    id: 6
     uid: alertmanager
     type: alertmanager
     access: proxy
@@ -151,6 +142,26 @@ datasources:
     secureJsonData:
       accessKey: test
       secretKey: test
+    isDefault: false
+  - name: Google Cloud Logging
+    uid: googlecloud-logging
+    type: googlecloud-logging-datasource
+    access: proxy
+    jsonData:
+      authenticationType: gce
+    isDefault: false
+  - name: Azure Monitor
+    uid: azure-monitor
+    type: grafana-azure-monitor-datasource
+    access: proxy
+    jsonData:
+      cloudName: azuremonitor
+      azureAuthType: clientsecret
+      tenantId: 00000000-0000-0000-0000-000000000000
+      clientId: 00000000-0000-0000-0000-000000000000
+      subscriptionId: 00000000-0000-0000-0000-000000000000
+    secureJsonData:
+      clientSecret: integration-test-not-a-secret
     isDefault: false
   - name: MySQL
     uid: mysql

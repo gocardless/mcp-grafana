@@ -12,8 +12,18 @@ permissions:
 
 jobs:
   test-integration:
-    name: Test Integration
+    # The nightly leg catches Grafana changes that reach Cloud before the
+    # pinned release, e.g. #1368. It is advisory: a nightly regression must
+    # not block PRs, and only the pinned leg is the required check.
+    name: ${{ matrix.grafana-image && 'Test Integration (Grafana nightly)' || 'Test Integration' }}
     runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.grafana-image != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        grafana-image: ["", "grafana/grafana:nightly"]
+    env:
+      GRAFANA_IMAGE: ${{ matrix.grafana-image }}
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -28,11 +38,8 @@ jobs:
         with:
           compose-file: "docker-compose.yaml"
 
-      - name: Set up Go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version: "1.26"
-          cache: true
+      - name: Set up mise
+        uses: ./.github/actions/setup-mise
 
       - name: Wait for Grafana API to be ready
         run: |
@@ -104,8 +111,16 @@ jobs:
             exit 1
           fi
 
+      # The compose action cuts off its error output, so the service that
+      # failed to start is visible only here.
+      - name: Show docker-compose status and logs
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail 200
+
       - name: Run integration tests
-        run: make test-integration
+        run: mise run test-integration
 
   test-cloud:
     name: Test Cloud
@@ -120,14 +135,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version: "1.26"
-          cache: true
+      - name: Set up mise
+        uses: ./.github/actions/setup-mise
 
       - id: get-secrets
-        uses: grafana/shared-workflows/actions/get-vault-secrets@3b321a9af994a0b7d8caa3130f3cd9b5cc08fd7a # get-vault-secrets/v2.0.2
+        uses: grafana/shared-workflows/actions/get-vault-secrets@7f79cfb9ffb287b9b311a6f36d9deb45bfd088fc # get-vault-secrets/v2.2.0
         with:
           # Secrets placed in the ci/repo/grafana/mcp-grafana/<path> path in Vault
           repo_secrets: |
@@ -143,4 +155,4 @@ jobs:
           GRAFANA_SERVICE_ACCOUNT_TOKEN: ${{ fromJSON(steps.get-secrets.outputs.secrets).GRAFANA_SERVICE_ACCOUNT_TOKEN }}
           ASSERTS_GRAFANA_SERVICE_ACCOUNT_TOKEN: ${{ fromJSON(steps.get-secrets.outputs.secrets).ASSERTS_GRAFANA_SERVICE_ACCOUNT_TOKEN }}
           DATASOURCEDEV_GRAFANA_SERVICE_ACCOUNT_TOKEN: ${{ fromJSON(steps.get-secrets.outputs.secrets).DATASOURCEDEV_GRAFANA_SERVICE_ACCOUNT_TOKEN }}
-        run: make test-cloud
+        run: mise run test-cloud

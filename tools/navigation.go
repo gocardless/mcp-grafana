@@ -11,10 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/mark3labs/mcp-go/server"
-
-	mcpgrafana "github.com/grafana/mcp-grafana"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
 )
 
 type GenerateDeeplinkParams struct {
@@ -24,9 +21,9 @@ type GenerateDeeplinkParams struct {
 	DatasourceUID       *string                      `json:"datasourceUid,omitempty" jsonschema:"description=Datasource UID (required for explore type)"`
 	PanelID             *int                         `json:"panelId,omitempty" jsonschema:"description=Panel ID (required for panel type)"`
 	Queries             []map[string]interface{}     `json:"queries,omitempty" jsonschema:"description=List of query objects for explore links (e.g. [{\"refId\":\"A\"\\,\"expr\":\"up\"}])"`
-	QueryParams         map[string]string            `json:"queryParams,omitempty" jsonschema:"description=Additional URL query parameters (for dashboard/panel types)"`
+	QueryParams         map[string]StringOrSlice     `json:"queryParams,omitempty" jsonschema:"description=Additional URL query parameters (for dashboard/panel types). Values can be a single string or an array of strings; an array repeats the parameter once per value\\, for multi-value variables (e.g. {\"var-instance\": [\"server1\"\\, \"server2\"]})"`
 	TimeRange           *TimeRange                   `json:"timeRange,omitempty" jsonschema:"description=Time range for the link"`
-	Shorten             bool                         `json:"shorten,omitempty" jsonschema:"description=If true\\, try to shorten the generated URL to /goto/<uid>. If shortening fails\\, return the original deeplink."`
+	Shorten             bool                         `json:"shorten,omitempty" jsonschema:"description=If true\\, try to shorten the generated URL to /goto/<uid>. If shortening fails\\, an error containing the full deeplink is returned."`
 }
 
 // DeeplinkProvisioningPreview identifies a not-yet-applied dashboard inside a
@@ -34,7 +31,7 @@ type GenerateDeeplinkParams struct {
 // that file; pullRequestUrl is read by the preview banner to surface the
 // upstream PR.
 type DeeplinkProvisioningPreview struct {
-	Repo           string `json:"repo" jsonschema:"required,description=Provisioning repository slug. List repositories via list_provisioning_repositories if unknown."`
+	Repo           string `json:"repo" jsonschema:"required,description=Provisioning repository slug (the repository name)."`
 	Path           string `json:"path" jsonschema:"required,description=Path to the dashboard file within the repository\\, relative to its root."`
 	Ref            string `json:"ref,omitempty" jsonschema:"description=Branch or commit SHA. Defaults to the repository's main branch when omitted."`
 	PullRequestURL string `json:"pullRequestUrl,omitempty" jsonschema:"description=Upstream pull request URL to surface in Grafana's preview banner."`
@@ -58,11 +55,11 @@ type TimeRange struct {
 }
 
 func grafanaBaseURLFromContext(ctx context.Context) (string, error) {
-	// Prefer the public URL from the Grafana client (fetched from /api/frontend/settings),
-	// falling back to the configured URL if the client is not available or has no public URL.
+	// Prefer the public URL from /api/frontend/settings (fetched on first use),
+	// falling back to the configured URL if there is no client or no public URL.
 	var baseURL string
-	if gc := mcpgrafana.GrafanaClientFromContext(ctx); gc != nil && gc.PublicURL != "" {
-		baseURL = gc.PublicURL
+	if publicURL := mcpgrafana.GrafanaPublicURL(ctx); publicURL != "" {
+		baseURL = strings.TrimRight(publicURL, "/")
 	} else {
 		config := mcpgrafana.GrafanaConfigFromContext(ctx)
 		baseURL = config.URL
@@ -72,7 +69,7 @@ func grafanaBaseURLFromContext(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("grafana url not configured. Please set GRAFANA_URL environment variable")
 	}
 
-	// Validate baseURL because gc.PublicURL is populated from Grafana's
+	// Validate baseURL because the public URL is populated from Grafana's
 	// /api/frontend/settings appUrl response, which is not covered by the
 	// configured URL validation. A misconfigured Grafana can return a malformed appUrl that flows into deeplink construction
 	// (e.g. http://%gg/d/<uid>) unless checked here.
@@ -144,10 +141,10 @@ func generateDeeplinkWithMode(ctx context.Context, args GenerateDeeplinkParams, 
 		}
 		timeParams := url.Values{}
 		if args.TimeRange.From != "" {
-			timeParams.Set("from", toGrafanaTimeParam(args.TimeRange.From))
+			timeParams.Set("from", toGrafanaTimeParam(args.TimeRange.From, false))
 		}
 		if args.TimeRange.To != "" {
-			timeParams.Set("to", toGrafanaTimeParam(args.TimeRange.To))
+			timeParams.Set("to", toGrafanaTimeParam(args.TimeRange.To, true))
 		}
 		if len(timeParams) > 0 {
 			deeplink = fmt.Sprintf("%s%s%s", deeplink, separator, timeParams.Encode())
@@ -160,10 +157,14 @@ func generateDeeplinkWithMode(ctx context.Context, args GenerateDeeplinkParams, 
 			separator = "&"
 		}
 		additionalParams := url.Values{}
-		for key, value := range args.QueryParams {
-			additionalParams.Set(key, value)
+		for key, values := range args.QueryParams {
+			for _, v := range values {
+				additionalParams.Add(key, v)
+			}
 		}
-		deeplink = fmt.Sprintf("%s%s%s", deeplink, separator, additionalParams.Encode())
+		if encoded := additionalParams.Encode(); encoded != "" {
+			deeplink = fmt.Sprintf("%s%s%s", deeplink, separator, encoded)
+		}
 	}
 
 	if !args.Shorten {
@@ -178,12 +179,10 @@ func generateDeeplinkWithMode(ctx context.Context, args GenerateDeeplinkParams, 
 
 	shortURL, err := shortenURL(ctx, deeplink)
 	if err != nil {
-		// Compatibility-first behavior: never fail deeplink generation when
-		// short-url creation is unavailable; return the long URL instead.
-		mcpgrafana.LoggerFromContext(ctx).WarnContext(ctx,
-			"failed to shorten generated deeplink; returning full URL",
-			"error", err)
-		return deeplink, nil
+		// Fail visibly: silently returning the long URL hides that the
+		// caller did not get what it asked for. The error carries the full
+		// deeplink so it is still usable.
+		return "", fmt.Errorf("failed to shorten deeplink (full URL: %s): %w", deeplink, err)
 	}
 
 	return shortURL, nil
@@ -214,12 +213,21 @@ func shortenURL(ctx context.Context, longURL string) (string, error) {
 	if !strings.HasPrefix(path, "/") {
 		return "", fmt.Errorf("url must include an absolute path")
 	}
-	// Grafana's /api/short-urls endpoint rejects absolute paths
-	// (messageId "shorturl.absolute-path") and requires the path to be
-	// relative, so strip the leading slash before submitting.
-	path = strings.TrimPrefix(path, "/")
 
-	// /api/short-urls rejects absolute paths, so strip the leading slash.
+	// When Grafana is served from a sub-path (e.g. root_url includes
+	// "/grafana"), the deeplink URL contains that prefix. Grafana's /goto
+	// redirect prepends the sub-path itself, so we must strip it here to
+	// avoid doubling (e.g. "/grafana/grafana/d/…" → 404).
+	publicParsed, err := url.Parse(publicBaseURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid public base url: %w", err)
+	}
+	if basePath := strings.TrimRight(publicParsed.Path, "/"); basePath != "" {
+		path = strings.TrimPrefix(path, basePath)
+	}
+
+	// Grafana's /api/short-urls endpoint rejects absolute paths
+	// (messageId "shorturl.absolute-path"), so strip the leading slash.
 	relativePath := strings.TrimPrefix(path, "/")
 
 	payload, err := json.Marshal(map[string]string{"path": relativePath})
@@ -307,33 +315,27 @@ func normalizeShortURLWithPublicBase(rawShortURL, publicBaseURL string) (string,
 
 var GenerateDeeplink = mcpgrafana.MustTool(
 	"generate_deeplink",
-	"Generate deeplink URLs for Grafana resources. Supports dashboards (requires dashboardUid or provisioningPreview), panels (requires dashboardUid or provisioningPreview, plus panelId), and Explore queries (requires datasourceUid and optionally queries). For dashboard and panel links, provisioningPreview points at a dashboard staged on a provisioning repository branch (e.g. a git-sync PR preview). For explore links, the time range and queries are embedded inside the Grafana explore state. Set shorten=true to also attempt a /goto/<uid> short URL; if shortening fails, the full deeplink is returned.",
+	"Generate deeplink URLs for Grafana resources. Supports dashboards (requires dashboardUid or provisioningPreview), panels (requires dashboardUid or provisioningPreview, plus panelId), and Explore queries (requires datasourceUid and optionally queries). For dashboard and panel links, provisioningPreview points at a dashboard staged on a provisioning repository branch (e.g. a git-sync PR preview). For explore links, the time range and queries are embedded inside the Grafana explore state. Set shorten=true to return a /goto/<uid> short URL instead; if shortening fails, an error containing the full deeplink is returned.",
 	generateDeeplink,
-	mcp.WithTitleAnnotation("Generate navigation deeplink"),
-	mcp.WithIdempotentHintAnnotation(false),
-	mcp.WithReadOnlyHintAnnotation(false),
-	mcp.WithDestructiveHintAnnotation(false),
-	mcp.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.WithTitleAnnotation("Generate navigation deeplink"),
+	mcpgrafana.WithIdempotentHintAnnotation(false),
+	mcpgrafana.WithReadOnlyHintAnnotation(false),
+	mcpgrafana.WithDestructiveHintAnnotation(false),
+	mcpgrafana.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.RequiresPermissions(), // short URLs need no RBAC action
 )
 
 var GenerateDeeplinkReadOnly = mcpgrafana.MustTool(
 	"generate_deeplink",
 	"Generate deeplink URLs for Grafana resources. Supports dashboards (requires dashboardUid or provisioningPreview), panels (requires dashboardUid or provisioningPreview, plus panelId), and Explore queries (requires datasourceUid and optionally queries). For dashboard and panel links, provisioningPreview points at a dashboard staged on a provisioning repository branch (e.g. a git-sync PR preview). In read-only mode, shorten=true is accepted but ignored and the full deeplink is returned.",
 	generateDeeplinkReadOnly,
-	mcp.WithTitleAnnotation("Generate navigation deeplink"),
-	mcp.WithIdempotentHintAnnotation(true),
-	mcp.WithReadOnlyHintAnnotation(true),
-	mcp.WithDestructiveHintAnnotation(false),
-	mcp.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.WithTitleAnnotation("Generate navigation deeplink"),
+	mcpgrafana.WithIdempotentHintAnnotation(true),
+	mcpgrafana.WithReadOnlyHintAnnotation(true),
+	mcpgrafana.WithDestructiveHintAnnotation(false),
+	mcpgrafana.WithOpenWorldHintAnnotation(false),
+	mcpgrafana.RequiresPermissions(), // short URLs need no RBAC action
 )
-
-func AddNavigationTools(mcp *server.MCPServer, enableWriteTools bool) {
-	if enableWriteTools {
-		GenerateDeeplink.Register(mcp)
-		return
-	}
-	GenerateDeeplinkReadOnly.Register(mcp)
-}
 
 // buildDashboardTargetURL returns the dashboard or provisioning-preview URL
 // (without time range or extra query params) for the dashboard and panel
@@ -348,7 +350,12 @@ func buildDashboardTargetURL(baseURL string, dashboardUID *string, preview *Deep
 	case !hasUID && preview == nil:
 		return "", fmt.Errorf("either dashboardUid or provisioningPreview must be set")
 	case hasUID:
-		return fmt.Sprintf("%s/d/%s", baseURL, *dashboardUID), nil
+		// PathEscape keeps "/", "?" and "#" inside the UID's path segment but
+		// leaves "." and ".." alone, which would address another page.
+		if *dashboardUID == "." || *dashboardUID == ".." {
+			return "", fmt.Errorf("invalid dashboardUid %q", *dashboardUID)
+		}
+		return fmt.Sprintf("%s/d/%s", baseURL, url.PathEscape(*dashboardUID)), nil
 	}
 
 	// url.PathEscape doesn't touch `..` (dots are valid path chars), so the
@@ -511,10 +518,10 @@ func exploreTimeRange(tr *TimeRange) map[string]string {
 	}
 	rangeObj := map[string]string{}
 	if tr.From != "" {
-		rangeObj["from"] = toGrafanaTimeParam(tr.From)
+		rangeObj["from"] = toGrafanaTimeParam(tr.From, false)
 	}
 	if tr.To != "" {
-		rangeObj["to"] = toGrafanaTimeParam(tr.To)
+		rangeObj["to"] = toGrafanaTimeParam(tr.To, true)
 	}
 	if len(rangeObj) == 0 {
 		return nil
@@ -529,7 +536,12 @@ func exploreTimeRange(tr *TimeRange) map[string]string {
 // strings like "2026-04-28T12:45:00Z" (20 chars) are silently ignored.
 // This function converts RFC 3339 timestamps to epoch milliseconds, which
 // is universally supported. Relative strings and epoch values pass through.
-func toGrafanaTimeParam(value string) string {
+//
+// Date-only ("2026-04-28") and naive ("2026-04-28T12:45:00") values are
+// converted too: Grafana would otherwise fall back to parseInt and read them
+// as epoch 2026ms. Naive values are taken as UTC, like the server's other
+// time parameters, and a date-only end resolves to the end of that day.
+func toGrafanaTimeParam(value string, end bool) string {
 	if _, err := strconv.ParseInt(value, 10, 64); err == nil {
 		return value
 	}
@@ -540,6 +552,15 @@ func toGrafanaTimeParam(value string) string {
 		return strconv.FormatInt(t.UnixMilli(), 10)
 	}
 	if t, err := time.Parse(time.RFC3339Nano, value); err == nil {
+		return strconv.FormatInt(t.UnixMilli(), 10)
+	}
+	if t, err := time.Parse(time.DateOnly, value); err == nil {
+		if end {
+			t = t.AddDate(0, 0, 1).Add(-time.Millisecond)
+		}
+		return strconv.FormatInt(t.UnixMilli(), 10)
+	}
+	if t, err := time.Parse("2006-01-02T15:04:05.999999999", value); err == nil {
 		return strconv.FormatInt(t.UnixMilli(), 10)
 	}
 	return value

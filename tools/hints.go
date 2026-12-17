@@ -8,16 +8,37 @@ import (
 
 // HintContext provides context for generating helpful hints
 type HintContext struct {
-	DatasourceType string    // "prometheus", "loki", "clickhouse", "cloudwatch"
-	Query          string    // The original query
-	ProcessedQuery string    // The query after macro/variable substitution (if different)
-	StartTime      time.Time // Parsed start time
-	EndTime        time.Time // Parsed end time
-	Error          error     // Any error that occurred (optional)
+	DatasourceType string      // "prometheus", "loki", "clickhouse", "cloudwatch"
+	Query          string      // The original query
+	ProcessedQuery string      // The query after macro/variable substitution (if different)
+	StartTime      time.Time   // Parsed start time
+	EndTime        time.Time   // Parsed end time
+	Error          error       // Any error that occurred (optional)
+	Cause          *EmptyCause // Detected cause; replaces the generic lists (optional)
+}
+
+// Values of EmptyResultHints.Reason. Scripts branch on these, so keep them stable.
+const (
+	ReasonMetricNotFound    = "metric_not_found"
+	ReasonNativeHistogram   = "native_histogram"
+	ReasonLabelNotFound     = "label_not_found"
+	ReasonNoMatchingSeries  = "no_matching_series"
+	ReasonNoMatchingStreams = "no_matching_streams"
+	ReasonLinesFiltered     = "lines_filtered"
+	ReasonNoDataInRange     = "no_data_in_range"
+	ReasonShifted           = "shifted"
+)
+
+// EmptyCause is a detected reason for an empty result, with one fix.
+type EmptyCause struct {
+	Reason  string
+	Summary string
+	Action  string
 }
 
 // EmptyResultHints contains hints for debugging empty results
 type EmptyResultHints struct {
+	Reason           string     `json:"reason,omitempty"` // set only when the cause was detected
 	Summary          string     `json:"summary"`
 	PossibleCauses   []string   `json:"possibleCauses"`
 	SuggestedActions []string   `json:"suggestedActions"`
@@ -49,6 +70,13 @@ func GenerateEmptyResultHints(ctx HintContext) *EmptyResultHints {
 	}
 	if debug.ProcessedQuery != "" || debug.TimeRange != "" {
 		hints.Debug = debug
+	}
+
+	if c := ctx.Cause; c != nil {
+		hints.Reason = c.Reason
+		hints.Summary = c.Summary
+		hints.SuggestedActions = []string{c.Action}
+		return hints
 	}
 
 	// Generate datasource-specific hints
@@ -93,6 +121,28 @@ func GenerateEmptyResultHints(ctx HintContext) *EmptyResultHints {
 		hints.PossibleCauses = getSnowflakeCauses(ctx)
 		hints.SuggestedActions = getSnowflakeActions(ctx)
 
+	case "cloudlogging":
+		hints.Summary = "The Google Cloud Logging query returned no log entries for the specified time range."
+		hints.PossibleCauses = getCloudLoggingCauses(ctx)
+		hints.SuggestedActions = getCloudLoggingActions(ctx)
+
+	case "azureloganalytics":
+		hints.Summary = "The Azure Log Analytics query returned no rows for the specified time range."
+		hints.PossibleCauses = getAzureLogAnalyticsCauses(ctx)
+		hints.SuggestedActions = getAzureLogAnalyticsActions()
+
+	case "azuremonitormetrics":
+		hints.Summary = "The Azure Monitor Metrics query returned no samples."
+		hints.PossibleCauses = []string{
+			"The metric API name may be incorrect for the resource type used as the metric namespace.",
+			"The resource may have no samples in the specified time range.",
+			"The metric may not support the chosen aggregation or time grain.",
+		}
+		hints.SuggestedActions = []string{
+			"Confirm the resource ID with query_azure_resource_graph and check the metric API name (name.value) for its resource type.",
+			"Try a wider time range or choose an aggregation and time grain supported by the metric in Grafana Explore.",
+		}
+
 	default:
 		hints.Summary = "The query returned no data for the specified parameters."
 		hints.PossibleCauses = getGenericCauses()
@@ -105,10 +155,7 @@ func GenerateEmptyResultHints(ctx HintContext) *EmptyResultHints {
 // getPrometheusCauses returns possible causes for empty Prometheus results
 func getPrometheusCauses(ctx HintContext) []string {
 	causes := []string{
-		"The metric may not exist in this Prometheus instance",
-		"The label selectors may not match any time series",
-		"The time range may be outside when the metric was being scraped",
-		"The scrape target may be down or not configured",
+		"The metric, labels, time range or scrape target may have no data.",
 	}
 
 	// Add query-specific causes
@@ -125,10 +172,9 @@ func getPrometheusCauses(ctx HintContext) []string {
 // getPrometheusActions returns suggested actions for empty Prometheus results
 func getPrometheusActions(ctx HintContext) []string {
 	actions := []string{
-		"Use list_prometheus_metric_names to verify the metric exists",
-		"Use list_prometheus_label_values to check available label values",
-		"Try expanding the time range to see if data exists in a different period",
-		"Verify the scrape configuration and target health in Prometheus",
+		"Check metrics/labels with list_prometheus_metric_names and list_prometheus_label_values.",
+		"Expand the time range to the last 6h or 24h.",
+		"Check scrape target health with up{job=\"...\"}.",
 	}
 
 	// Add query-specific actions
@@ -142,10 +188,7 @@ func getPrometheusActions(ctx HintContext) []string {
 // getLokiCauses returns possible causes for empty Loki results
 func getLokiCauses(ctx HintContext) []string {
 	causes := []string{
-		"The stream selector labels may not match any log streams",
-		"No logs were ingested during the specified time range",
-		"The filter expression may be too restrictive",
-		"The label values in the selector may be misspelled or incorrect",
+		"The stream selector, time range or filters may not match available logs.",
 	}
 
 	// Add query-specific causes
@@ -163,10 +206,9 @@ func getLokiCauses(ctx HintContext) []string {
 // getLokiActions returns suggested actions for empty Loki results
 func getLokiActions(ctx HintContext) []string {
 	actions := []string{
-		"Use list_loki_label_names to verify available labels",
-		"Use list_loki_label_values to check values for specific labels",
-		"Use query_loki_stats to check if logs exist for the stream selector",
-		"Try expanding the time range to see if logs exist in a different period",
+		"Check labels with list_loki_label_names and list_loki_label_values.",
+		"Check the stream selector with query_loki_stats.",
+		"Expand the time range to the last 6h or 24h.",
 	}
 
 	// Add query-specific actions
@@ -174,7 +216,7 @@ func getLokiActions(ctx HintContext) []string {
 		actions = append(actions, "Try removing pipeline stages to see if the base stream selector matches any logs")
 	}
 	if strings.Contains(ctx.Query, "=~") {
-		actions = append(actions, "Verify regex patterns are correct - use list_loki_label_values to see actual values")
+		actions = append(actions, "Verify regex patterns against the available label values.")
 	}
 
 	return actions
@@ -243,6 +285,58 @@ func getInfluxDBActions(ctx HintContext) []string {
 		"Inspect available measurements and tags with a broader query first (Flux: `from(bucket: \"...\") |> range(start: -1h) |> limit(n: 5)`; InfluxQL: `SHOW MEASUREMENTS`)",
 		"Try expanding the time range to see if data exists earlier",
 		"Remove tag filters one at a time to find the restrictive one",
+	}
+}
+
+// getCloudLoggingCauses returns possible causes for empty Google Cloud Logging results
+func getCloudLoggingCauses(ctx HintContext) []string {
+	causes := []string{
+		"The project ID may be wrong, or the datasource's service account may lack the Logs Viewer role on it",
+		"The filter may be too restrictive (resource.type, resource.labels, logName, or severity may not match any entries)",
+		"No logs were written in the time range, or the log bucket's retention period has expired them",
+	}
+	q := strings.ToLower(ctx.Query)
+	if strings.Contains(q, "timestamp") {
+		causes = append(causes, "The filter contains a timestamp clause that conflicts with the automatically applied time range")
+	}
+	if strings.Contains(q, "severity=") && !strings.Contains(q, "severity>=") && !strings.Contains(q, "severity<=") {
+		causes = append(causes, "severity= matches one exact level; severity>=ERROR also matches CRITICAL, ALERT, and EMERGENCY")
+	}
+	return causes
+}
+
+// getCloudLoggingActions returns suggested actions for empty Google Cloud Logging results
+func getCloudLoggingActions(ctx HintContext) []string {
+	return []string{
+		"Verify the project ID with list_cloud_logging_projects",
+		"Remove timestamp clauses from the filter; the time range comes from start/end",
+		"Broaden the filter, e.g. start from resource.type=\"k8s_container\" alone, then add labels one at a time",
+		"Expand the time range to check whether data exists earlier",
+		"If the project uses custom log buckets or sinks, list them with list_cloud_logging_buckets and pass bucketId",
+	}
+}
+
+// getAzureLogAnalyticsCauses returns possible causes for empty Azure Log Analytics results
+func getAzureLogAnalyticsCauses(ctx HintContext) []string {
+	causes := []string{
+		"The table may not exist in these workspaces, or the resources may send their logs to a different workspace",
+		"The where clauses may not match any rows (column names and string comparisons are case-sensitive with ==)",
+		"No logs were ingested in the time range; Log Analytics ingestion can lag by several minutes",
+	}
+	if strings.Contains(strings.ToLower(ctx.Query), "ago(") {
+		causes = append(causes, "The query contains an ago() filter that may conflict with the automatically applied time range")
+	}
+	return causes
+}
+
+// getAzureLogAnalyticsActions returns suggested actions for empty Azure Log Analytics results
+func getAzureLogAnalyticsActions() []string {
+	return []string{
+		"Check which tables have data with: search * | summarize count() by $table",
+		"Remove ago() filters; the time range comes from start/end",
+		"Use =~ or has for case-insensitive matching",
+		"Expand the time range to check whether data exists earlier",
+		"Find other workspaces with query_azure_resource_graph: resources | where type == \"microsoft.operationalinsights/workspaces\"",
 	}
 }
 

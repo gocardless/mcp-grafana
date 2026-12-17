@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	"github.com/grafana/incident-go"
-	mcpgrafana "github.com/grafana/mcp-grafana"
+	mcpgrafana "github.com/grafana/mcp-grafana/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -503,5 +503,68 @@ func TestResolveIncidentCustomField(t *testing.T) {
 		_, err := resolveIncidentCustomField(nil, "Blast Radius")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no custom fields are configured")
+	})
+}
+
+func TestActiveIncidentsQuery(t *testing.T) {
+	ctx, fake := newFakeIncidentClient(t, map[string]any{
+		"IncidentsService.QueryIncidentPreviews": incident.QueryIncidentPreviewsResponse{
+			IncidentPreviews: []incident.IncidentPreview{{IncidentID: "7", Title: "checkout is down", SeverityLabel: "critical"}},
+		},
+	})
+
+	result, err := ActiveIncidents(ctx, 100)
+	require.NoError(t, err)
+	require.Len(t, result.Incidents, 1)
+	assert.Equal(t, "critical", result.Incidents[0].Severity)
+
+	var request incident.QueryIncidentPreviewsRequest
+	fake.bodyFor(t, "IncidentsService.QueryIncidentPreviews", &request)
+	assert.Equal(t, "isdrill:false status:active", request.Query.QueryString)
+	assert.Equal(t, 100, request.Query.Limit)
+}
+
+func TestListIncidentsPaging(t *testing.T) {
+	responses := map[string]any{
+		"IncidentsService.QueryIncidentPreviews": incident.QueryIncidentPreviewsResponse{
+			IncidentPreviews: []incident.IncidentPreview{{IncidentID: "1", Title: "a"}},
+			Cursor:           incident.Cursor{HasMore: true, NextValue: "page-2"},
+		},
+	}
+
+	t.Run("returns the next cursor", func(t *testing.T) {
+		ctx, fake := newFakeIncidentClient(t, responses)
+		result, err := listIncidents(ctx, ListIncidentsParams{Limit: 1})
+		require.NoError(t, err)
+		assert.True(t, result.HasMore)
+		assert.Equal(t, "page-2", result.NextCursor)
+
+		var request incident.QueryIncidentPreviewsRequest
+		fake.bodyFor(t, "IncidentsService.QueryIncidentPreviews", &request)
+		assert.Empty(t, request.Cursor.NextValue)
+	})
+
+	t.Run("sends the cursor it is given", func(t *testing.T) {
+		ctx, fake := newFakeIncidentClient(t, responses)
+		_, err := listIncidents(ctx, ListIncidentsParams{Limit: 1, Cursor: "page-2"})
+		require.NoError(t, err)
+
+		var request incident.QueryIncidentPreviewsRequest
+		fake.bodyFor(t, "IncidentsService.QueryIncidentPreviews", &request)
+		assert.Equal(t, "page-2", request.Cursor.NextValue)
+	})
+
+	t.Run("no cursor on the last page", func(t *testing.T) {
+		last := map[string]any{
+			"IncidentsService.QueryIncidentPreviews": incident.QueryIncidentPreviewsResponse{
+				IncidentPreviews: []incident.IncidentPreview{{IncidentID: "2", Title: "b"}},
+				Cursor:           incident.Cursor{HasMore: false, NextValue: "ignored"},
+			},
+		}
+		ctx, _ := newFakeIncidentClient(t, last)
+		result, err := listIncidents(ctx, ListIncidentsParams{Limit: 1})
+		require.NoError(t, err)
+		assert.False(t, result.HasMore)
+		assert.Empty(t, result.NextCursor)
 	})
 }

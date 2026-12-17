@@ -62,6 +62,18 @@ Before adding a tool, please check whether an existing one could answer the same
 
 If two open PRs would add overlapping tools, we'd rather consolidate them before merging than ship both and deprecate one later. Searching [open pull requests](https://github.com/grafana/mcp-grafana/pulls) for your tool's area before you start is genuinely worth the two minutes — it has saved contributors here from duplicating each other's work.
 
+## Check for an existing solution before re-implementing Grafana behavior
+
+Before writing code that copies Grafana behavior (such as query macro expansion, interval math, or datasource formatting), check these in order:
+
+1. **Grafana's HTTP API and datasource backends.** Does an endpoint already do the work — for example `/api/ds/query` for macro expansion and step calculation?
+2. **`gcx`.** Does `gcx` already expose the operation?
+3. **Code already in this repo.** Is there an existing helper that already handles it?
+
+If one of these does the work, use it instead of re-implementing it. If none fits, note in the PR description what you checked and why it did not fit so reviewers can see the check was made.
+
+When a local copy is still necessary (for example, when a query must be parsed before it is sent), name the upstream Grafana function it mirrors in a comment so future changes can keep them aligned.
+
 ## A note on AI-assisted contributions
 
 These are welcome, and plenty of good contributions to this repo were written with an agent's help. Two requests:
@@ -73,32 +85,60 @@ A PR that is easy to generate can still be expensive to review. The proposal ste
 
 ## Measuring the token cost
 
-CI runs a **Token Analysis** check on every pull request, including from forks. It compares your branch against the current baseline and fails above a 5% increase.
+CI runs a **Token Analysis** check on every pull request, including from forks. It compares your branch against the branch you're merging into and fails above a 5% increase.
 
 To see the numbers, open that check's run and read its summary — you'll get the baseline, the new total, the change, and a per-tool breakdown of what was added or modified. It isn't posted as a comment, so it's worth knowing where to look.
 
 If you want the number before you push, or you're weighing two designs against each other:
 
 ```bash
-make token-baseline   # once, on main
-make token-check      # on your branch
+mise run token-baseline   # once, on your base branch
+mise run token-check      # on your branch
 ```
 
 A tool's cost is almost entirely its description and its JSON schema. If your delta looks larger than you expected, that's usually where to trim — long parameter descriptions and deeply nested schemas are the expensive parts.
 
+## Don't update CHANGELOG.md
+
+The changelog is generated automatically when a release is cut. PRs that touch `CHANGELOG.md` cause merge conflicts for everyone else. Leave it alone — your change will be picked up at release time.
+
+### Changelog entries
+
+The type of your PR title decides the next version: `fix` gives a patch release, `feat` a minor one. Other types, such as `chore` and `docs`, do not appear in the changelog. A CI check rejects a title that is not a conventional commit.
+
+A `feat`, `fix` or `perf` PR must write its own changelog entry. The PR template has an empty block for it in the description. Write the entry between the two marker lines:
+
+```
+BEGIN_COMMIT_OVERRIDE
+feat(dashboard): save charts to new or existing dashboards (#1234)
+feat(dashboard): retry a chart save that has invalid options (#1234)
+END_COMMIT_OVERRIDE
+```
+
+- Say what the user gains, not what the code does.
+- Use one line, or more than one if the PR has more than one change that a user sees.
+- End each line with the PR number in parentheses. The changelog links it.
+- Start each line with the same type as the PR title. The block changes the wording, not the type.
+- Mark a breaking change with `!` after the type, in the title and in each line of the entry: `feat(tools)!: remove the old tool (#1234)`. The block replaces the whole commit message, so a `BREAKING CHANGE` footer is lost, and the block cannot contain one.
+- Leave the block empty for other types and for a dependency update.
+
+CI rejects a missing entry and any other block. The entry also works on a PR that is already merged: if a block there is wrong, the release workflow stops until a maintainer fixes the description.
+
+Do not write `BEGIN_COMMIT_OVERRIDE` anywhere else in a PR description, not even in a sentence or an HTML comment. release-please reads the text after that word as the changelog entry, so CI rejects it too.
+
 ## Conventions that CI enforces
 
-Run `make lint` and `make test-unit` before pushing. The specifics:
+Run `mise run lint` and `mise run test-unit` before pushing. The specifics:
 
 - **Signed commits are required.** Every commit must have a verified signature — this is [an organisation-wide Grafana policy](https://community.grafana.com/t/action-required-signed-commits-mandatory-for-all-grafana-repositories/163404). Setting this up once saves a round trip later; it is the most common reason a finished PR sits unmerged here.
 - **The CLA must be signed.** It's a required check, so nothing can merge without it, however good the code is.
 - **Conventional commit messages** — `feat(tools):`, `fix(loki):`, `docs:` and so on.
-- **Commas inside `jsonschema` struct tags must be escaped.** There's a dedicated linter because it's easy to get wrong: `make lint-jsonschema-fix` will fix it for you.
+- **Commas inside `jsonschema` struct tags must be escaped.** There's a dedicated linter because it's easy to get wrong: `mise run lint-jsonschema-fix` will fix it for you.
 - **No bare boolean sub-schemas.** An `any` or `interface{}` field makes the schema reflector emit `true`, which breaks some MCP clients outright. Tool creation panics if this happens; add the type to the reflector's `Mapper` in `tools.go`.
-- **Pass `context.Context` through Grafana API client calls** — enforced by `make lint-openapi`.
-- **Write tools must respect `--disable-write`.** Any tool that creates, updates or deletes anything must be registered so that it disappears when the server runs read-only. Take the `enableWriteTools` parameter in your category's `Add*Tools` function.
-- **Query tools must respect `--disable-query`.** Any tool that executes a query against a datasource must disappear when query execution is disabled. Take the `enableQueryTools` parameter in your category's `Add*Tools` function, and leave metadata and discovery tools registered unconditionally. If the tool passes the query through unfiltered — raw SQL, InfluxQL — it can write, so it counts as a write tool too: add its category to `mutatingQueryCategories` in `cmd/mcp-grafana/main.go` so `--disable-write` removes it.
-- **New tools need a row in the README's tool table**, including the category and the required RBAC permissions and scopes.
+- **Pass `context.Context` through Grafana API client calls** — enforced by `mise run lint-openapi`.
+- **Write tools must respect `--disable-write`.** Every tool is listed once in its category in `tools/catalog.go`, and its constructor says which gates apply. A tool that creates, updates or deletes anything is `write(...)`, so it disappears when the server runs read-only.
+- **Query tools must respect `--disable-query`.** A tool that executes a query against a datasource is `query(...)`, so it disappears when query execution is disabled; metadata and discovery tools are `read(...)`. If the tool passes the query through unfiltered — raw SQL, InfluxQL — it can write, so it is `writeQuery(...)` and `--disable-write` removes it too.
+- **New tools declare their RBAC permissions** with `mcpgrafana.RequiresPermissions(...)` on the `MustTool` call (see `tools/rbac.go` for shared groups such as `datasourceQuery`), and **need a row in the README's tool table** with the category and required scopes. The permissions column is generated: run `go test ./cmd/mcp-grafana -run TestReadmeToolPermissions -update-readme`.
 
 The checks that must pass to merge are `license/cla`, `Test Unit`, `Test Integration`, `Lint Go`, `Lint JSON Schemas`, `docker` and `docker-alpine`. `Test Cloud` and the Python E2E suites are informational — `Test Cloud` cannot pass from a fork at all, because it needs credentials, so please don't worry about it being red.
 
@@ -109,3 +149,46 @@ The checks that must pass to merge are `license/cla`, `Test Unit`, `Test Integra
 - **If we're going to say no, we'll try to say it on the issue, not on your PR.** That's the whole point of proposing first.
 
 Thanks — the constraint this document describes exists because people rely on this server being fast and cheap to load, and that's worth protecting.
+
+## Preparing a contribution
+
+Keep each PR focused on one change. Describe the problem, resulting behavior, and validation performed.
+Include regression tests with bug fixes and meaningful coverage with new functionality.
+For visible UI changes, include before/after screenshots and check keyboard access, semantic HTML,
+accessible names, and theme behavior. Follow the [frontend testing guide](contribute/testing.md)
+when writing or reviewing UI tests. Report checks that could not run rather than claiming they passed.
+
+Report vulnerabilities through
+[Grafana's security reporting page](https://grafana.com/legal/report-a-security-issue/), not public issues.
+
+## Signed commits
+
+Every contributed commit must have a signature that GitHub verifies, including commits authored
+with an agent. A `Signed-off-by` trailer (`git commit -s`) is not a cryptographic signature.
+
+Set up [SSH or GPG commit signing](https://docs.github.com/en/authentication/managing-commit-signature-verification/about-commit-signature-verification)
+with your own identity and register the public signing key with GitHub. Once configured:
+
+```bash
+git config --local commit.gpgsign true
+git commit -m "docs: clarify contribution guidance"
+```
+
+[Check GitHub's verification status](https://docs.github.com/en/authentication/troubleshooting-commit-signature-verification/checking-your-commit-and-tag-signature-verification-status)
+on every commit in the PR. Local signing alone does not guarantee GitHub verification.
+If signing fails, fix the key or signing-agent setup rather than disabling signing. Preserve original
+authorship when repairing signatures. Coordinate before rewriting published history. Agents must
+obtain explicit approval before doing so. Do not re-sign another contributor's commits as your own.
+
+For local SSH signature verification with `git log --show-signature`, first configure
+`gpg.ssh.allowedSignersFile` with the trusted signing identity and public key. An error about a
+missing allowed-signers file means local verification is not configured. It does not mean signing failed.
+
+## Testing skill licenses
+
+The two Markdown skills under `.claude/skills/frontend-testing-strategy/` and
+`.claude/skills/panel-testing-strategy/` adapt guidance from grafana/grafana. They retain
+AGPL-3.0-only, with the text in [SHARED-TESTING-LICENSE](.claude/skills/SHARED-TESTING-LICENSE).
+They are development guidance, not server or UI implementation files. This exception does not replace
+this repository's Apache-2.0 license. Moving these skills to a
+shared repository does not itself change their license. Any relicensing requires authorization.
